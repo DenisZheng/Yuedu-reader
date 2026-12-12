@@ -27,11 +27,20 @@ struct OffShelfReadRecords: Equatable {
         self.records = Array(records.prefix(Self.limit))
     }
 
-    /// The records with `record` at the front, in place of an older one for the same book.
     func recording(_ record: Record) -> OffShelfReadRecords {
-        let key = Self.bookKey(title: record.title, author: record.author)
-        let others = records.filter { Self.bookKey(title: $0.title, author: $0.author) != key }
-        return OffShelfReadRecords(records: [record] + others)
+        recording([record])
+    }
+
+    private func recording(_ additions: [Record]) -> OffShelfReadRecords {
+        // 书架顺序不是阅读顺序，先和已有记录按时间合并，再按作品去重并截断。
+        var seen = Set<String>()
+        var latest: [Record] = []
+        for item in (additions + records).sorted(by: { $0.lastRead > $1.lastRead }) {
+            guard seen.insert(Self.bookKey(title: item.title, author: item.author)).inserted else { continue }
+            latest.append(item)
+            if latest.count == Self.limit { break }
+        }
+        return OffShelfReadRecords(records: latest)
     }
 
     /// One book, whatever its title's width and spacing — the key search results merge by.
@@ -47,14 +56,20 @@ struct OffShelfReadRecords: Equatable {
         at date: Date = Date(),
         defaults: UserDefaults = .standard
     ) {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        record([Record(title: title, author: author, coverUrl: coverUrl, lastRead: date)], defaults: defaults)
+    }
+
+    static func record(_ entries: [Record], defaults: UserDefaults) {
+        let additions = entries.compactMap { item -> Record? in
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            return Record(title: title, author: item.author, coverUrl: item.coverUrl, lastRead: item.lastRead)
+        }
+        guard !additions.isEmpty else { return }
         let stored = defaults.string(forKey: storageKey).flatMap(OffShelfReadRecords.init(rawValue:))
             ?? OffShelfReadRecords()
-        let updated = stored.recording(
-            Record(title: trimmed, author: author, coverUrl: coverUrl, lastRead: date)
-        )
-        defaults.set(updated.rawValue, forKey: storageKey)
+        let updated = stored.recording(additions)
+        if updated != stored { defaults.set(updated.rawValue, forKey: storageKey) }
     }
 }
 

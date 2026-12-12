@@ -47,7 +47,7 @@ struct BookChapterStorageTests {
     }
 
     @Test("a shelf saved with its tables of contents inside opens complete and moves them out")
-    func inlineShelfOpensCompleteAndMovesListsOut() throws {
+    func inlineShelfOpensCompleteAndMovesListsOut() async throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let metadataURL = directory.appendingPathComponent("books_meta.json")
@@ -57,8 +57,8 @@ struct BookChapterStorageTests {
         let book = onlineBook(title: "舊版書架", chapterCount: 0)
         try writeInlineShelf([(book, chapters)], to: metadataURL)
 
-        let store = BookStore(metadataFileURL: metadataURL)
-        store.waitForQueuedWrites()
+        let store = await BookStore.openForLaunch(metadataFileURL: metadataURL)
+        await BookStore.queuedWritesLanded()
 
         #expect(describe(store.readingBook(id: book.id)?.onlineChapters) == describe(chapters))
         #expect(try shelfObjects(at: metadataURL).first?["onlineChapters"] == nil)
@@ -129,6 +129,31 @@ struct BookChapterStorageTests {
         let reopened = BookStore(metadataFileURL: metadataURL)
         #expect(reopened.books.first?.totalChapterNum == 33)
         #expect(reopened.chapters(for: book.id)?.count == 33)
+    }
+
+    @Test("开书路由不读目录，进入阅读器前异步准备两千章")
+    func coldReaderRoute() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("books_meta.json")
+        let initial = BookStore(metadataFileURL: file)
+        let book = onlineBook(title: "冷开书", chapterCount: 2000)
+        initial.replaceBooksFromSync([book])
+        initial.flushPendingMetadataSave()
+        let store = BookStore(metadataFileURL: file)
+        let start = ContinuousClock.now
+        let route = store.readingRecord(id: book.id)
+        print("OPEN_SCALE chapters=2000 route=\(start.duration(to: .now))")
+        #expect(route?.totalChapterNum == 2000)
+        #expect(route?.onlineChapters?.count == nil)
+        #expect(!store.chaptersPrepared(for: book.id))
+        await store.prepareReaderChapters(for: book.id)
+        #expect(store.chaptersPrepared(for: book.id))
+        #expect(store.readingBook(id: book.id)?.onlineChapters?.count == 2000)
+        let replacement = onlineBook(title: "插入第一项", chapterCount: 1)
+        store.replaceBooksFromSync([replacement, book])
+        #expect(store.readingRecord(id: book.id)?.title == book.title)
+        store.flushPendingMetadataSave()
     }
 
     @Test("a book read without shelving keeps its list on its own too")
@@ -216,7 +241,7 @@ struct BookChapterStorageTests {
     /// (光遇聚合) — about the 138 MB shelf of 2026-10-04. Set
     /// `TEST_RUNNER_YUEDU_SHELF_BENCHMARK=1` to run it; it is minutes long under Debug.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["YUEDU_SHELF_BENCHMARK"] != nil))
-    func benchmarkLeavingForegroundWithTesterSizedShelf() throws {
+    func benchmarkLeavingForegroundWithTesterSizedShelf() async throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let metadataURL = directory.appendingPathComponent("books_meta.json")
@@ -231,9 +256,14 @@ struct BookChapterStorageTests {
         try writeInlineShelf(shelf, to: metadataURL)
         let bytes = try Data(contentsOf: metadataURL).count
 
+        let start = SourcePerfTrace.now
+        let turn = Task { @MainActor in (SourcePerfTrace.now - start) * 1_000 }
+        let store = await BookStore.openForLaunch(metadataFileURL: metadataURL)
+        let load = milliseconds(since: start)
+        let mainTurn = await turn.value
+        #expect(store.books.count == 110)
+        #expect(mainTurn < 500)
         var t0 = SourcePerfTrace.now
-        let store = BookStore(metadataFileURL: metadataURL)
-        let load = milliseconds(since: t0)
 
         var flushes: [Double] = []
         for chapter in 0..<3 {
@@ -244,14 +274,21 @@ struct BookChapterStorageTests {
         }
 
         t0 = SourcePerfTrace.now
-        let reopened = BookStore(metadataFileURL: metadataURL)
+        let reopenStart = t0
+        let nextTurn = Task { @MainActor in (SourcePerfTrace.now - reopenStart) * 1_000 }
+        let reopened = await BookStore.openForLaunch(metadataFileURL: metadataURL)
         let reopen = milliseconds(since: t0)
+        let reopenTurn = await nextTurn.value
+        #expect(reopenTurn < 500)
+        #expect(reopened.readingRecord(id: target)?.currentPosition == 0.03)
         t0 = SourcePerfTrace.now
+        await reopened.prepareReaderChapters(for: target)
         let opened = reopened.readingBook(id: target)?.onlineChapters?.count
         let openBook = milliseconds(since: t0)
 
         let report = "⏱ bench.shelf inlineBytes=\(bytes) load=\(Int(load))ms "
-            + "flush=\(flushes.map { Int($0) })ms reopen=\(Int(reopen))ms openBook=\(Int(openBook))ms"
+            + "flush=\(flushes.map { Int($0) })ms reopen=\(Int(reopen))ms openBook=\(Int(openBook))ms "
+            + "mainTurn=\(mainTurn)ms reopenTurn=\(reopenTurn)ms"
         print(report)
         AppLogger.parse(report)
         #expect(opened == 2_000)

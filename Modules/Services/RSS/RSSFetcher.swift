@@ -1165,7 +1165,7 @@ final class RSSFetcher: ObservableObject {
         }
 
         do {
-            let (data, httpResponse) = try await session.data(for: request)
+            let (data, httpResponse) = try await BoundedResponseLoader.load(request, session: session, transport: "rss.feed")
 
             if let http = httpResponse as? HTTPURLResponse, http.statusCode == 304 {
                 self.response = .notModified
@@ -1227,10 +1227,12 @@ final class RSSFetcher: ObservableObject {
     }
 
     private func fetchDiscoveredFeed(from data: Data, sourceURL: URL, originalSource: RSSSource) async -> Bool {
-        let candidates = RSSFeedDiscovery.feedURLs(inHTML: data, baseURL: sourceURL)
+        let candidates = await RSSFeedDiscovery.candidates(in: data, baseURL: sourceURL)
         var lastDiscoveryError: String?
-        for candidate in candidates where candidate.absoluteString != sourceURL.absoluteString {
+        for candidate in candidates {
+            guard !Task.isCancelled else { return false }
             var resolvedSource = originalSource
+            resolvedSource.resolvedFeedURL = nil
             resolvedSource.url = candidate.absoluteString
             await fetchItems(from: resolvedSource, metadata: nil, allowFeedDiscovery: false)
             if error == nil, response != nil || !items.isEmpty {

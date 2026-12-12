@@ -4,7 +4,7 @@ import SwiftUI
 
 @MainActor
 final class RSSStore: ObservableObject {
-    static let shared = RSSStore(storageDirectory: defaultStorageDirectory)
+    static let shared = RSSStore(storageDirectory: defaultStorageDirectory, loadInBackground: true)
     private static var defaultStorageDirectory: URL {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
@@ -78,24 +78,29 @@ final class RSSStore: ObservableObject {
     var sourceBrowseRevision: UInt64 { configurationRevision &+ contentRevision }
     private var contentRevision: UInt64 = 0
     // 仅owner派生索引：避免状态动作逐次扫描全库；不持有另一份内容/状态。
-    private var articleLocations: [String: (sourceID: String, index: Int)] = [:]
-    private var legacyArticleIDs: [String: Set<String>] = [:]
-    private var unreadBySource: [String: Int] = [:]
+    private var articleIndex = ArticleIndex()
     @Published private var feedMetadataBySource: [String: RSSFeedFetchMetadata] = [:]
 
-    private let sourceStorageURL: URL
-    private let folderStorageURL: URL
-    private let articleStorageURL: URL
-    private let statusStorageURL: URL
-    private let feedMetadataStorageURL: URL
+    private let storageDirectory: URL
+    private var startup: Task<Void, Never>?
 
-    init(storageDirectory: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!) {
-        sourceStorageURL = storageDirectory.appendingPathComponent("rss_sources.json")
-        folderStorageURL = storageDirectory.appendingPathComponent("rss_folders.json")
-        articleStorageURL = storageDirectory.appendingPathComponent("rss_articles.json")
-        statusStorageURL = storageDirectory.appendingPathComponent("rss_article_status.json")
-        feedMetadataStorageURL = storageDirectory.appendingPathComponent("rss_feed_metadata.json")
-        load()
+    init(storageDirectory: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!,
+         loadInBackground: Bool = false) {
+        self.storageDirectory = storageDirectory
+        if loadInBackground {
+            startup = Task {
+                let snapshot = await Self.readOnLaunch(storageDirectory)
+                apply(snapshot)
+                startup = nil
+            }
+        } else {
+            apply(Self.readStorage(storageDirectory))
+        }
+    }
+
+    /// 首屏、通知和后台刷新等待同一个任务，不会各自读盘或重复发布。
+    func waitUntilLoaded() async {
+        await startup?.value
     }
 
     func addSource(_ source: RSSSource) {
@@ -112,25 +117,23 @@ final class RSSStore: ObservableObject {
 
     func addSourcesReturningAdded(_ newSources: [RSSSource]) -> [RSSSource] {
         guard !newSources.isEmpty else { return [] }
-        var existingURLs = Set(sources.map(\.url))
-        var addedSources: [RSSSource] = []
-
-        for var source in newSources where !existingURLs.contains(source.url) {
-            let groupName = normalizedFolderName(source.sourceGroup)
-            source.sourceGroup = groupName
-            if let groupName {
-                ensureFolderExists(named: groupName)
-            }
-            source.sortOrder = nextSourceSortOrder(inFolderNamed: groupName)
-            mutateSources(invalidating: [source.id]) { sources.append(source) }
-            existingURLs.insert(source.url)
-            addedSources.append(source)
-        }
-
-        if !addedSources.isEmpty {
+        let changes = importSnapshot().adding(newSources)
+        guard changes.added > 0 else { return [] }
+        mutateSources(invalidating: changes.changedIDs) { sources = changes.sources }
+        if changes.folders.count != folders.count {
+            folders = changes.folders
             save([.sources, .folders])
+        } else {
+            save(.sources)
         }
-        return addedSources
+        return Array(sources.suffix(changes.added))
+    }
+
+    func importOPML(_ input: RSSOPMLParser.Input) async throws -> Set<String> {
+        let imported = try await RSSOPMLParser.sources(from: input)
+        let changes = try await RSSOPMLParser.prepare(imported, snapshot: importSnapshot())
+        try await commitImport(changes)
+        return changes.changedIDs
     }
 
     func removeSource(at offsets: IndexSet) {
@@ -158,7 +161,7 @@ final class RSSStore: ObservableObject {
         }
         articleStatuses = articleStatuses.filter { key, value in
             !articleIDs.contains(key) && !sourceIDs.contains(value.sourceID ?? "")
-                && !(legacyIDs.contains(key) && legacyArticleIDs[key] == nil)
+                && !(legacyIDs.contains(key) && articleIndex.legacyIDs[key] == nil)
         }
         save()
     }
@@ -393,7 +396,7 @@ final class RSSStore: ObservableObject {
     /// 分类/查询列表以持久owner的源顺序展示；空作用域绝不回退为全源缓存。
     func articles(for sourceID: String, scope: RSSArticleScope) -> [RSSArticleRecord] {
         (cachedArticlesBySource[sourceID] ?? []).enumerated().compactMap { index, record in
-            guard (record.scope ?? .feed) == scope, articleLocations[record.id]?.index == index else { return nil }
+            guard (record.scope ?? .feed) == scope, articleIndex.locations[record.id]?.index == index else { return nil }
             return record.applying(status: articleStatuses[record.id])
         }
     }
@@ -401,7 +404,7 @@ final class RSSStore: ObservableObject {
     func articles(for sourceID: String) -> [RSSArticleRecord] {
         (cachedArticlesBySource[sourceID] ?? []).enumerated()
             .compactMap { index, record -> RSSArticleRecord? in
-                guard articleLocations[record.id]?.index == index else { return nil }
+                guard articleIndex.locations[record.id]?.index == index else { return nil }
                 return record.applying(status: articleStatuses[record.id])
             }
             .sorted { lhs, rhs in
@@ -409,26 +412,65 @@ final class RSSStore: ObservableObject {
             }
     }
 
-    func articles(for smartFeed: RSSSmartFeedKind) -> [RSSArticleRecord] {
-        allArticles().filter { article in
-            switch smartFeed {
-            case .today:
-                return Calendar.current.isDateInToday(article.pubDate ?? article.fetchedAt)
-            case .allUnread:
-                return !article.isRead
-            case .starred:
-                return article.isFavorite
+    struct Timeline: Sendable {
+        let records: [RSSArticleRecord]
+        let sources: [String: RSSSource]
+        let unread: Int
+    }
+
+    /// 视图只保留当前版本的结果；排序期间不跨线程访问 store。
+    private struct ArticleSnapshot: Sendable {
+        let sources: [RSSSource]
+        let cache: [String: [RSSArticleRecord]]
+        let statuses: [String: RSSArticleStatus]
+        let locations: [String: (sourceID: String, index: Int)]
+
+        func ordered(for kind: RSSSmartFeedKind?) -> [RSSArticleRecord] {
+            var records: [RSSArticleRecord] = []
+            let calendar = Calendar.current
+            for source in sources {
+                for (index, record) in (cache[source.id] ?? []).enumerated() {
+                    guard let location = locations[record.id], location.sourceID == source.id, location.index == index else { continue }
+                    let article = record.applying(status: statuses[record.id])
+                    switch kind {
+                    case .today: guard calendar.isDateInToday(article.pubDate ?? article.fetchedAt) else { continue }
+                    case .allUnread: guard !article.isRead else { continue }
+                    case .starred: guard article.isFavorite else { continue }
+                    case nil: break
+                    }
+                    records.append(article)
+                }
+            }
+            records.sort { ($0.pubDate ?? $0.fetchedAt) > ($1.pubDate ?? $1.fetchedAt) }
+            return records
+        }
+
+        @concurrent
+        func timeline(for kind: RSSSmartFeedKind) async -> Timeline {
+            SourcePerfTrace.span("rss.timeline", "main=\(Thread.isMainThread) sources=\(sources.count)") {
+                let records = ordered(for: kind)
+                let index = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                return Timeline(records: records, sources: index, unread: records.lazy.filter { !$0.isRead }.count)
             }
         }
     }
 
-    func allArticles() -> [RSSArticleRecord] {
-        sources
-            .flatMap { articles(for: $0.id) }
-            .sorted { lhs, rhs in
-                (lhs.pubDate ?? lhs.fetchedAt) > (rhs.pubDate ?? rhs.fetchedAt)
-            }
+    private var articleSnapshot: ArticleSnapshot {
+        .init(sources: sources, cache: cachedArticlesBySource, statuses: articleStatuses, locations: articleIndex.locations)
     }
+
+    func timeline(for kind: RSSSmartFeedKind) async -> Timeline {
+        await articleSnapshot.timeline(for: kind)
+    }
+
+    func articles(for smartFeed: RSSSmartFeedKind) -> [RSSArticleRecord] {
+        articleSnapshot.ordered(for: smartFeed)
+    }
+
+    func allArticles() -> [RSSArticleRecord] {
+        articleSnapshot.ordered(for: nil)
+    }
+
 
     func status(for articleID: String) -> RSSArticleStatus? {
         if let status = articleStatuses[articleID], status.identityVersion == RSSIdentity.version { return status }
@@ -540,7 +582,7 @@ final class RSSStore: ObservableObject {
     /// articles (Debug simulator). Same answer: `applying(status:)` takes `isRead` from the
     /// status when there is one.
     func unreadCount(for sourceID: String) -> Int {
-        unreadBySource[sourceID, default: 0]
+        articleIndex.unreadCounts[sourceID, default: 0]
     }
 
     private func isRead(_ article: RSSArticleRecord) -> Bool {
@@ -557,7 +599,7 @@ final class RSSStore: ObservableObject {
         var count = 0
         for source in sources {
             for (index, article) in (cachedArticlesBySource[source.id] ?? []).enumerated()
-                where articleLocations[article.id]?.index == index && !isRead(article) {
+                where articleIndex.locations[article.id]?.index == index && !isRead(article) {
                 switch smartFeed {
                 case .today:
                     if Calendar.current.isDateInToday(article.pubDate ?? article.fetchedAt) { count += 1 }
@@ -611,10 +653,10 @@ final class RSSStore: ObservableObject {
 
     func article(id articleID: String) -> RSSArticleRecord? {
         let resolvedID: String
-        if articleLocations[articleID] != nil { resolvedID = articleID }
-        else if let aliases = legacyArticleIDs[articleID], aliases.count == 1, let only = aliases.first { resolvedID = only }
+        if articleIndex.locations[articleID] != nil { resolvedID = articleID }
+        else if let aliases = articleIndex.legacyIDs[articleID], aliases.count == 1, let only = aliases.first { resolvedID = only }
         else { return nil }
-        guard let location = articleLocations[resolvedID], source(id: location.sourceID) != nil,
+        guard let location = articleIndex.locations[resolvedID], source(id: location.sourceID) != nil,
               let records = cachedArticlesBySource[location.sourceID], records.indices.contains(location.index) else { return nil }
         return records[location.index].applying(status: articleStatuses[resolvedID])
     }
@@ -677,7 +719,8 @@ final class RSSStore: ObservableObject {
             sourceOptionJSON[ticket.sourceID] = value.variableJSON
             files.insert(.variables)
         }
-        if !files.isEmpty { save(files) }
+        // 脚本变量属于刷新结果；用户显式修改仍由 save 立即提交。
+        if !files.isEmpty { saveRefreshResult(files) }
         return true
     }
 
@@ -724,57 +767,83 @@ final class RSSStore: ObservableObject {
         save(.articles)
     }
 
-    func updateMediaProgress(articleID: String, attachmentKey: String, position: Double, duration: Double? = nil) {
+    private var pendingMediaSave: (key: String, start: Double, since: ContinuousClock.Instant)?
+
+    func updateMediaProgress(articleID: String, attachmentKey: String, position: Double,
+                             duration: Double? = nil, force: Bool = true) {
         guard position.isFinite, position >= 0, let article = article(id: articleID),
               duration == nil || (duration!.isFinite && duration! >= 0) else { return }
         let articleID = article.id
         var status = self.status(for: articleID) ?? RSSArticleStatus(articleId: articleID)
         let key = RSSIdentity.attachment(articleID: articleID, key: attachmentKey)
         let progress = RSSMediaProgress(position: position, duration: duration)
-        guard status.mediaProgress?[key] != progress else { return }
+        let previous = status.mediaProgress?[key]
+        guard previous != progress else {
+            if force, pendingMediaSave != nil { save(.statuses) }
+            return
+        }
         status.sourceID = article.sourceId
         status.identityVersion = RSSIdentity.version
         status.scope = article.scope
         if status.mediaProgress == nil { status.mediaProgress = [:] }
         status.mediaProgress?[key] = progress
         articleStatuses[articleID] = status
+        // 沿用书架音频的 30 秒进度差和 60 秒时间上限；最终位置始终由文章状态持有。
+        if !force {
+            if pendingMediaSave == nil { pendingMediaSave = (key, previous?.position ?? 0, .now) }
+            if let pendingMediaSave, pendingMediaSave.key == key,
+               abs(position - pendingMediaSave.start) < 30,
+               pendingMediaSave.since.duration(to: .now) < .seconds(60) { return }
+        }
         save(.statuses)
     }
 
     private func updateCachedArticle(articleId: String, status: RSSArticleStatus, previousRead: Bool? = nil) {
-        guard let location = articleLocations[articleId],
+        guard let location = articleIndex.locations[articleId],
               let records = cachedArticlesBySource[location.sourceID], records.indices.contains(location.index) else { return }
         let old = records[location.index]
         if let previousRead, previousRead != status.isRead {
-            unreadBySource[location.sourceID, default: 0] += status.isRead ? -1 : 1
+            articleIndex.unreadCounts[location.sourceID, default: 0] += status.isRead ? -1 : 1
         }
         cachedArticlesBySource[location.sourceID]?[location.index] = old.applying(status: status)
     }
 
+    private struct ArticleIndex: Sendable {
+        var locations: [String: (sourceID: String, index: Int)] = [:]
+        var legacyIDs: [String: Set<String>] = [:]
+        var unreadCounts: [String: Int] = [:]
+
+        init(records: [String: [RSSArticleRecord]] = [:], statuses: [String: RSSArticleStatus] = [:]) {
+            for (id, articles) in records { update(articles, replacing: [], for: id, statuses: statuses) }
+        }
+
+        mutating func update(_ records: [RSSArticleRecord], replacing old: [RSSArticleRecord],
+                             for sourceID: String, statuses: [String: RSSArticleStatus]) {
+            for record in old {
+                locations[record.id] = nil
+                if let legacy = record.legacyID {
+                    legacyIDs[legacy]?.remove(record.id)
+                    if legacyIDs[legacy]?.isEmpty == true { legacyIDs[legacy] = nil }
+                }
+            }
+            var unread = 0
+            for (index, record) in records.enumerated() {
+                if locations[record.id] == nil {
+                    locations[record.id] = (sourceID, index)
+                    if !(statuses[record.id]?.isRead ?? record.isRead) { unread += 1 }
+                }
+                if let legacy = record.legacyID { legacyIDs[legacy, default: []].insert(record.id) }
+            }
+            unreadCounts[sourceID] = unread
+        }
+    }
+
     private func indexArticles(_ records: [RSSArticleRecord], replacing old: [RSSArticleRecord], for sourceID: String) {
-        for record in old {
-            articleLocations[record.id] = nil
-            if let legacy = record.legacyID {
-                legacyArticleIDs[legacy]?.remove(record.id)
-                if legacyArticleIDs[legacy]?.isEmpty == true { legacyArticleIDs[legacy] = nil }
-            }
-        }
-        var unread = 0
-        for (index, record) in records.enumerated() {
-            if articleLocations[record.id] == nil {
-                articleLocations[record.id] = (sourceID, index)
-                if !isRead(record) { unread += 1 }
-            }
-            if let legacy = record.legacyID { legacyArticleIDs[legacy, default: []].insert(record.id) }
-        }
-        unreadBySource[sourceID] = unread
+        articleIndex.update(records, replacing: old, for: sourceID, statuses: articleStatuses)
     }
 
     private func rebuildArticleIndex() {
-        articleLocations = [:]
-        legacyArticleIDs = [:]
-        unreadBySource = [:]
-        for (sourceID, records) in cachedArticlesBySource { indexArticles(records, replacing: [], for: sourceID) }
+        articleIndex = ArticleIndex(records: cachedArticlesBySource, statuses: articleStatuses)
     }
 
     private func applyFeedInfo(_ feedInfo: RSSFeedInfo?, to sourceID: String) {
@@ -883,29 +952,59 @@ final class RSSStore: ObservableObject {
             .max() ?? -1) + 1
     }
 
-    private func backfillFoldersFromSources() {
-        var didChange = false
-        for source in sources {
-            guard let groupName = normalizedFolderName(source.sourceGroup) else { continue }
-            didChange = ensureFolderExists(named: groupName) || didChange
-        }
-        if didChange {
-            save()
+    private struct StorageSnapshot: Sendable {
+        var sources: [RSSSource]
+        var folders: [RSSFolder]
+        var records: [String: [RSSArticleRecord]]
+        var statuses: [String: RSSArticleStatus]
+        var metadata: [String: RSSFeedFetchMetadata]
+        var runtime: RSSRuntimeStateFile?
+        var index: ArticleIndex
+        var unreadable: Set<String>
+        var repairedFolders: Bool
+    }
+
+    @concurrent
+    private nonisolated static func readOnLaunch(_ directory: URL) async -> StorageSnapshot {
+        SourcePerfTrace.span("rss.startup", "main=\(Thread.isMainThread)", thresholdMs: 0) {
+            readStorage(directory)
         }
     }
 
-    private func load() {
-        sources = load([RSSSource].self, from: sourceStorageURL) ?? []
-        folders = load([RSSFolder].self, from: folderStorageURL) ?? []
-        cachedArticlesBySource = load([String: [RSSArticleRecord]].self, from: articleStorageURL) ?? [:]
-        articleStatuses = load([String: RSSArticleStatus].self, from: statusStorageURL) ?? [:]
-        feedMetadataBySource = load([String: RSSFeedFetchMetadata].self, from: feedMetadataStorageURL) ?? [:]
-        if let runtime = load(RSSRuntimeStateFile.self, from: sourceStorageURL.deletingLastPathComponent().appendingPathComponent("rss_runtime_variables.json")) {
-            sourceVariables = runtime.values
-            sourceOptionJSON = runtime.options
+    private nonisolated static func readStorage(_ directory: URL) -> StorageSnapshot {
+        var unreadable = Set<String>()
+        func read<T: Decodable>(_ type: T.Type, _ filename: String) -> T? {
+            load(type, from: directory.appendingPathComponent(filename), unreadableFiles: &unreadable)
         }
-        rebuildArticleIndex()
-        backfillFoldersFromSources()
+        let sources = read([RSSSource].self, "rss_sources.json") ?? []
+        var folders = read([RSSFolder].self, "rss_folders.json") ?? []
+        let records = read([String: [RSSArticleRecord]].self, "rss_articles.json") ?? [:]
+        let statuses = read([String: RSSArticleStatus].self, "rss_article_status.json") ?? [:]
+        let metadata = read([String: RSSFeedFetchMetadata].self, "rss_feed_metadata.json") ?? [:]
+        let runtime = read(RSSRuntimeStateFile.self, "rss_runtime_variables.json")
+        let originalCount = folders.count
+        for source in sources {
+            guard let group = source.sourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !group.isEmpty, !folders.contains(where: { $0.name.caseInsensitiveCompare(group) == .orderedSame }) else { continue }
+            let order = (folders.lazy.map(\.sortOrder).max() ?? -1) + 1
+            folders.append(RSSFolder(name: group, sortOrder: order))
+        }
+        return StorageSnapshot(sources: sources, folders: folders, records: records, statuses: statuses,
+                               metadata: metadata, runtime: runtime, index: ArticleIndex(records: records, statuses: statuses),
+                               unreadable: unreadable, repairedFolders: folders.count != originalCount)
+    }
+
+    private func apply(_ snapshot: StorageSnapshot) {
+        unreadableFiles = snapshot.unreadable
+        sources = snapshot.sources
+        folders = snapshot.folders
+        cachedArticlesBySource = snapshot.records
+        articleStatuses = snapshot.statuses
+        feedMetadataBySource = snapshot.metadata
+        sourceVariables = snapshot.runtime?.values ?? [:]
+        sourceOptionJSON = snapshot.runtime?.options ?? [:]
+        articleIndex = snapshot.index
+        if snapshot.repairedFolders && !unreadableFiles.contains("rss_folders.json") { save(.folders) }
     }
 
     func replaceFromSync(
@@ -975,6 +1074,7 @@ final class RSSStore: ObservableObject {
     /// change in the middle of a refresh is not written ahead of an older state of a file.
     private func save(_ files: StoredFiles = .all) {
         let files = files.union(pendingRefreshFiles)
+        if files.contains(.statuses) { pendingMediaSave = nil }
         pendingRefreshFiles = []
         dirtyFiles.formUnion(files)
         if persistenceTask == nil {
@@ -1017,7 +1117,7 @@ final class RSSStore: ObservableObject {
     private var restoreTransaction: UUID?
 
     var restoreFileTargets: [WebDAVRestoreJournal.Role: URL] {
-        let root = sourceStorageURL.deletingLastPathComponent()
+        let root = storageDirectory
         return Dictionary(uniqueKeysWithValues: WebDAVRestoreJournal.Role.rssFiles.map {
             ($0.0, root.appendingPathComponent($0.1))
         })
@@ -1071,7 +1171,7 @@ final class RSSStore: ObservableObject {
         let records = await RSSBackupCodec.materialize(snapshot)
         try Task.checkCancellation()
         try await flushPersistence()
-        try await Self.backupBeforeRestore(directory: sourceStorageURL.deletingLastPathComponent())
+        try await Self.backupBeforeRestore(directory: storageDirectory)
         try Task.checkCancellation()
         guard configuration == configurationRevision, content == contentRevision else {
             throw RSSImportService.Issue.stalePlan
@@ -1137,6 +1237,7 @@ final class RSSStore: ObservableObject {
     }
 
     func flushPersistence() async throws {
+        if pendingMediaSave != nil { save(.statuses) }
         await persistenceTask?.value
         guard !persistenceFailed else { throw RSSImportService.Issue.persistence }
     }
@@ -1174,7 +1275,7 @@ final class RSSStore: ObservableObject {
                 statuses: files.contains(.statuses) ? articleStatuses : nil,
                 metadata: files.contains(.feedMetadata) ? feedMetadataBySource : nil,
                 variables: files.contains(.variables) ? RSSRuntimeStateFile(values: sourceVariables, options: sourceOptionJSON) : nil,
-                directory: sourceStorageURL.deletingLastPathComponent()
+                directory: storageDirectory
             )
             #if DEBUG
             snapshot.writeFailure = persistenceWriteFailure
@@ -1225,7 +1326,7 @@ final class RSSStore: ObservableObject {
         }
     }
 
-    private func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
+    private nonisolated static func load<T: Decodable>(_ type: T.Type, from url: URL, unreadableFiles: inout Set<String>) -> T? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
             let value = try JSONDecoder().decode(type, from: Data(contentsOf: url))

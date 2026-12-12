@@ -34,6 +34,35 @@ struct MangaChapterParserTests {
         #expect(MangaChapterParser.imageURLs(from: "   \n  ").isEmpty)
     }
 
+    @Test("长章离线校验让出主线程，破损离线包不与在线页混用")
+    @MainActor
+    func offlineLongChapter() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pages = (0..<121).map {
+            MangaChapterManifest.Page(sourceURL: "https://page.invalid/\($0).jpg", filename: "\($0).jpg", byteCount: 1)
+        }
+        for page in pages { try Data([1]).write(to: directory.appendingPathComponent(page.filename)) }
+        let manifest = MangaChapterManifest(sourceURL: "https://page.invalid", tocTitle: "chapter", pages: pages, completedAt: .now)
+        try JSONEncoder().encode(manifest).write(to: directory.appendingPathComponent("manifest.json"))
+        let html = pages.map { "<img src='\($0.sourceURL)'>" }.joined(separator: "\n")
+        var yielded = false
+        Task { @MainActor in yielded = true }
+        let start = ContinuousClock.now
+        let offlineResult = await MangaChapterParser.preparePages(from: html, headers: [:], localDir: directory)
+        let offline = try #require(offlineResult)
+        print("MANGA_SCALE pages=\(offline.count) yielded=\(yielded) elapsed=\(start.duration(to: .now))")
+        #expect(yielded)
+        try #require(offline.count == 121)
+        #expect(offline[89].localURL?.lastPathComponent == "89.jpg")
+        try Data().write(to: directory.appendingPathComponent("119.jpg"))
+        let onlineResult = await MangaChapterParser.preparePages(from: html, headers: [:], localDir: directory)
+        let online = try #require(onlineResult)
+        #expect(online.count == 121)
+        #expect(online.allSatisfy { $0.localURL == nil })
+    }
+
     @Test("pages attach headers and page indices")
     func pagesAttachHeaders() {
         let headers = ["Referer": "https://example.com"]

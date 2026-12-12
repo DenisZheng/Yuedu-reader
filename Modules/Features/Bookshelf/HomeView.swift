@@ -774,12 +774,10 @@ private struct BookshelfContentView: View {
                 Button(localized("刪除"), role: .destructive) {
                     let ids = selectedBookIds
                     withAnimation(reduceMotion ? nil : DSAnimation.standard) {
-                        ids.forEach { id in
-                            if let book = store.readingBook(id: id) {
-                                SourceCallBackService.notify(.delBookShelf, book: book)
-                            }
-                            store.delete(bookId: id)
+                        for book in store.readingBooks where ids.contains(book.id) {
+                            SourceCallBackService.notify(.delBookShelf, book: book)
                         }
+                        store.delete(bookIDs: ids)
                         selectedBookIds = []
                     }
                 }

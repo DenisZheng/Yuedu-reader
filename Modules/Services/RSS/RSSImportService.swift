@@ -82,6 +82,36 @@ enum RSSImportService {
         var revision: UInt64
         var sources: [RSSSource]
         var folders: [RSSFolder]
+
+        /// OPML 和手工新增都跳过已有地址，并从每组原来的最大序号接着排。
+        func adding(_ incoming: [RSSSource]) -> Changes {
+            var changes = Changes(revision: revision, sources: sources, folders: folders,
+                                  changedIDs: [], added: 0, updated: 0, skipped: 0, errors: 0)
+            var keys = Set<String>()
+            var orders: [String: Int] = [:]
+            var names = Set(folders.map { $0.name.folding(options: .caseInsensitive, locale: nil) })
+            var nextFolder = (folders.lazy.map(\.sortOrder).max() ?? -1) + 1
+            for source in sources {
+                keys.insert(source.sourceKey)
+                let group = source.sourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                orders[group] = max(orders[group] ?? source.sortOrder, source.sortOrder)
+            }
+            for var source in incoming {
+                guard keys.insert(source.sourceKey).inserted else { changes.skipped += 1; continue }
+                let group = source.sourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                source.sourceGroup = group.isEmpty ? nil : group
+                if !group.isEmpty, names.insert(group.folding(options: .caseInsensitive, locale: nil)).inserted {
+                    changes.folders.append(RSSFolder(name: group, sortOrder: nextFolder))
+                    nextFolder += 1
+                }
+                source.sortOrder = (orders[group] ?? -1) + 1
+                orders[group] = source.sortOrder
+                changes.sources.append(source)
+                changes.changedIDs.insert(source.id)
+                changes.added += 1
+            }
+            return changes
+        }
     }
 
     struct Plan: Sendable {

@@ -19,6 +19,7 @@ struct RSSHomeRowVoiceOverActionsTests {
 
     @Test func eachRowOffersItsSwipeActionsOnce() async throws {
         let store = RSSStore.shared
+        await store.waitUntilLoaded()
         store.seedForTesting()
         _ = store.addFolder(named: Self.folderName)
         // Shown, whatever the simulator was left with.

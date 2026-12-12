@@ -17,11 +17,40 @@ struct SearchSourceScope: Equatable, Sendable {
         self.selectedSourceURLs = selectedSourceURLs
     }
 
-    func resolvedSources(from sources: [BookSource]) -> [BookSource] {
-        let enabledSources = sources.filter(\.enabled)
-        guard mode == .custom else { return enabledSources }
+    struct Key: Equatable, Sendable {
+        let revision: Int
+        let scope: SearchSourceScope
+    }
 
-        return enabledSources.filter { source in
+    struct Selection: Sendable {
+        let key: Key
+        let enabled: [BookSource]
+        let selected: [BookSource]
+    }
+
+    @MainActor
+    func prepare(in store: BookSourceStore) async -> Selection? {
+        if !store.isLoaded { await store.waitUntilLoaded() }
+        guard !Task.isCancelled else { return nil }
+        let key = Key(revision: store.mutationRevision, scope: self)
+        let result = await prepare(store.sources, key: key)
+        guard !Task.isCancelled, store.mutationRevision == key.revision else { return nil }
+        return result
+    }
+
+    @concurrent
+    private func prepare(_ sources: [BookSource], key: Key) async -> Selection {
+        let enabled = sources.filter(\.enabled)
+        return Selection(key: key, enabled: enabled, selected: resolveEnabled(enabled))
+    }
+
+    func resolvedSources(from sources: [BookSource]) -> [BookSource] {
+        resolveEnabled(sources.filter(\.enabled))
+    }
+
+    private func resolveEnabled(_ enabled: [BookSource]) -> [BookSource] {
+        guard mode == .custom else { return enabled }
+        return enabled.filter { source in
             let key = Self.sourceKey(for: source)
             return !key.isEmpty && selectedSourceURLs.contains(key)
         }

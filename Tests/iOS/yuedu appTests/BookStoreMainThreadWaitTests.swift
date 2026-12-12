@@ -11,6 +11,34 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct BookStoreMainThreadWaitTests {
+    @Test("启动时让出主线程，仍能读到队列中最后一次保存的书和离架记录")
+    func launchReadsQueuedWrites() async throws {
+        let url = try metadataURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = BookStore(metadataFileURL: url)
+        var record = ReadingBook(title: "离架", contentFilename: "test.epub")
+        record.isInBookshelf = false
+        let book = ReadingBook(title: "新书", contentFilename: "new.epub")
+        let release = DispatchSemaphore(value: 0)
+        BookStore.persistQueue.async { _ = release.wait(timeout: .now() + 2) }
+        store.saveReadingBook(record)
+        store.saveReadingBook(book)
+        let start = SourcePerfTrace.now
+        // 只有启动读取让出主线程，这次主线程回调才能在超时前放行写入。
+        let turn = Task { @MainActor in
+            let elapsed = (SourcePerfTrace.now - start) * 1_000
+            release.signal()
+            return elapsed
+        }
+        let reopened = await BookStore.openForLaunch(metadataFileURL: url)
+        let mainMs = await turn.value
+        print("SHELF_COLD mainTurn=\(mainMs)ms")
+        #expect(mainMs < 500)
+        #expect(reopened.books.map(\.id) == [book.id])
+        #expect(reopened.readingRecord(id: record.id)?.isInBookshelf == false)
+        #expect(reopened.mutationRevision == 1)
+    }
+
     /// 移除遠端書庫的書：the reading record is written before the shelf that no longer lists it.
     @Test func removingARemoteReferenceDoesNotWaitForTheWriteQueue() throws {
         let url = try metadataURL()

@@ -1224,7 +1224,8 @@ struct ReaderView: View {
 
         if chapterChanged {
             let entryState = readerViewModel.chapterState(for: newChapter)
-            let entryContentAvailable = isChapterContentAvailable(at: newChapter)
+            // ensureChapterReady 会通过加载器复核磁盘；翻页回调只消费已经验证的状态。
+            let entryContentAvailable = readerViewModel.isChapterContentAvailable(at: newChapter)
             let entryAction = ReaderChapterPresentation.entryRefreshAction(
                 chapterIndex: newChapter,
                 usesCoreText: usesCoreTextEPUB,
@@ -1258,7 +1259,7 @@ struct ReaderView: View {
             if let engine = epubRenderer.engine, usesCoreTextEPUB {
                 let navigator = readerNavigator
                 for neighbor in [newChapter - 1, newChapter + 1]
-                where spineChapters.indices.contains(neighbor) && isChapterContentAvailable(at: neighbor) {
+                where spineChapters.indices.contains(neighbor) && readerViewModel.isChapterContentAvailable(at: neighbor) {
                     Task { @MainActor in
                         let waitStart = ProcessInfo.processInfo.systemUptime
                         let waited = await navigator?.awaitOpeningTransitionEnd() ?? false
@@ -1272,6 +1273,8 @@ struct ReaderView: View {
                             since: waitStart,
                             thresholdMs: 0
                         )
+                        guard currentChapterIndex == newChapter,
+                              readerViewModel.isChapterContentAvailable(at: neighbor) else { return }
                         await engine.preloadChapter(at: neighbor)
                     }
                 }

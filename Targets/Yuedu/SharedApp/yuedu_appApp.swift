@@ -1,16 +1,42 @@
+import Combine
 import YueduCoreText
 import SwiftUI
 
+private struct LibraryLoadingView: View {
+    var body: some View {
+        ProgressView(localized("正在載入書庫"))
+    }
+}
+
+#Preview("启动加载") {
+    LibraryLoadingView()
+}
+
+/// 所有窗口共用一次加载，任一窗口消失都不会取消另一个窗口的准备工作。
+@MainActor
+private final class LibraryLaunch: ObservableObject {
+    @Published private(set) var bookStore: BookStore?
+
+    init() {
+        Task {
+            let rss = RSSStore.shared
+            let store = await BookStore.openForLaunch()
+            await rss.waitUntilLoaded()
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-seed-rss-articles") {
+                rss.seedForTesting()
+            } else {
+                rss.removeTestSeed()
+            }
+            #endif
+            bookStore = store
+        }
+    }
+}
+
 struct yuedu_appApp: App {
     @UIApplicationDelegateAdaptor(RSSAppNotificationDelegate.self) private var rssNotificationDelegate
-    // The app's own store is the only one that takes over the reading modes older builds
-    // kept in UserDefaults, the only one whose removed books leave their names in
-    // 搜索's 最近閱讀, and the only one whose opened books feed AI 推薦's genres.
-    @StateObject private var bookStore = BookStore(
-        legacyReaderSettingsDefaults: .standard,
-        offShelfReadRecordsDefaults: .standard,
-        readingGenres: .shared
-    )
+    @StateObject private var launch = LibraryLaunch()
 
     @StateObject private var bookSourceDeepLinkHandler = BookSourceDeepLinkHandler()
     @Environment(\.scenePhase) private var scenePhase
@@ -163,12 +189,6 @@ struct yuedu_appApp: App {
         if ProcessInfo.processInfo.arguments.contains("-seed-custom-explore-page") {
             LegacyCustomExplorePages.seedForTesting()
         }
-        // A feed with two articles, for 訂閱的最新文章 (unified library 5g).
-        if ProcessInfo.processInfo.arguments.contains("-seed-rss-articles") {
-            RSSStore.shared.seedForTesting()
-        } else {
-            RSSStore.shared.removeTestSeed()
-        }
         #endif
         // First launch only, and only once the library is read: the read runs off the main
         // thread now, and evaluating `sources` here used to read the whole file inline on
@@ -227,43 +247,38 @@ struct yuedu_appApp: App {
         )
     }
 
+    @State private var pendingImports: [URL] = []
+
+    @ViewBuilder
+    private var loadedContent: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-continuous-scroll-gesture-test") {
+            ContinuousScrollGestureFixture()
+        } else if ProcessInfo.processInfo.arguments.contains(AIChatDesignFixture.launchArgument) {
+            AIChatDesignFixture()
+        } else if ProcessInfo.processInfo.arguments.contains(HomeDesignFixture.launchArgument) {
+            HomeDesignFixture()
+        } else {
+            ContentView()
+        }
+        #else
+        ContentView()
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
-                #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("-continuous-scroll-gesture-test") {
-                    ContinuousScrollGestureFixture()
-                } else if ProcessInfo.processInfo.arguments.contains(AIChatDesignFixture.launchArgument) {
-                    AIChatDesignFixture()
-                } else if ProcessInfo.processInfo.arguments.contains(HomeDesignFixture.launchArgument) {
-                    HomeDesignFixture()
+                if let bookStore = launch.bookStore {
+                    loadedContent
+                        .environmentObject(bookStore)
+                        .environment(bookStore.filledCovers)
                 } else {
-                    ContentView()
+                    LibraryLoadingView()
                 }
-                #else
-                ContentView()
-                #endif
             }
-                .environmentObject(bookStore)
-                .environment(bookStore.filledCovers)
-
                 .environment(\.appDependencies, .live)
-                #if DEBUG
-                .task {
-                    await Self.runAutoImportIfNeeded(bookStore: bookStore)
-                }
-                #endif
-                .onOpenURL { incomingURL in
-                    if incomingURL.isFileURL {
-
-                        let importer = SharedImportQueueDrainer.shared
-                        // A cold-launch URL may arrive before onAppear binds stores.
-                        importer.bind(bookStore: bookStore)
-                        Task { await importer.openFile(incomingURL) }
-                        return
-                    }
-                    handleImportLink(incomingURL)
-                }
+                .onOpenURL(perform: handleImportLink)
                 // A source script's `java.openUrl(legado://…)` (legado-E opens its importer
                 // directly). Routed here rather than through the system: another installed
                 // app can claim the `legado` scheme.
@@ -274,7 +289,11 @@ struct yuedu_appApp: App {
                 .sheet(isPresented: bookSourceImportSheetBinding) {
                     BookSourceImportConfirmSheet(handler: bookSourceDeepLinkHandler)
                 }
-                .onAppear {
+                .onChange(of: launch.bookStore != nil, initial: true) { _, _ in
+                    guard let bookStore = launch.bookStore else { return }
+                    #if DEBUG
+                    Task { await Self.runAutoImportIfNeeded(bookStore: bookStore) }
+                    #endif
                     CoreTextFontRegistrationService.cleanupStaleTemporaryFonts()
                     // Remove the retired discover-page cache directory written by
                     // earlier test builds; nothing reads it anymore. No-op once gone.
@@ -289,6 +308,8 @@ struct yuedu_appApp: App {
                     }
                     SharedImportQueueDrainer.shared.bind(bookStore: bookStore)
                     WebDAVManager.shared.bind(bookStore: bookStore)
+                    for url in pendingImports { handleImportLink(url) }
+                    pendingImports.removeAll()
                     DiagnosticScale.publish(bookStore: bookStore, reason: "launch")
                     // What an earlier 清除封面快取 deleted, or a cover download that failed then
                     // (feedback #116).
@@ -331,8 +352,8 @@ struct yuedu_appApp: App {
                     // Unified library 3d: empty covers and descriptions fill in the foreground, on Wi-Fi.
                     bookStore.metadataFill.setActive(scenePhase == .active)
                     // Seamless iCloud: merge with the cloud on launch, then look for new chapters.
-                    launchOwnsChapterRefresh = true
-                    syncThenRefreshChapters(syncReason: ICloudSyncManager.isConfigured && GlobalSettings.shared.iCloudAutoSync ? "launch" : nil)
+                    launchOwnsChapterRefresh = scenePhase != .active
+                    syncThenRefreshChapters(bookStore: bookStore, syncReason: ICloudSyncManager.isConfigured && GlobalSettings.shared.iCloudAutoSync ? "launch" : nil)
                 }
         }
         // On the scene, not on the window's content: SwiftUI does not update a view out of the
@@ -340,14 +361,18 @@ struct yuedu_appApp: App {
         // never heard the app reach the background while the Open In reader was up. The app's
         // full-screen presentations now leave the content in place (`coversFullScreen()`), but
         // what the app does on leaving it does not hang on that. The scene's first `.active`
-        // still comes after the content's `onAppear` (iOS 17.5 and 27.1, 2026-11-02), so what
-        // `onAppear` binds is bound by then.
+        // 冷启动时首个 active 可能早于读盘结束，数据相关的工作统一从就绪回调启动。
         .onChange(of: scenePhase) { _, newPhase in
             MainThreadMonitor.shared.notePhase(String(describing: newPhase))
             // Named so a stall on the way into the background says whether this
             // handler was it: the field's background stalls all read "no
             // instrumented span" (MainThreadStall, 3.0.0 (129)).
             SourcePerfTrace.span("scene.phase.\(newPhase)", thresholdMs: 5) {
+                guard let bookStore = launch.bookStore else {
+                    if newPhase == .background { DiagnosticLog.shared.noteEnteredBackground() }
+                    if newPhase == .active { DiagnosticLog.shared.noteBecameActive() }
+                    return
+                }
                 WebDAVIndexCoordinator.shared.setActive(newPhase == .active)
                 RuleSubscriptionStore.shared.setActive(newPhase == .active)
                 bookStore.metadataFill.setActive(newPhase == .active)
@@ -401,7 +426,7 @@ struct yuedu_appApp: App {
                     let launchRefreshes = launchOwnsChapterRefresh
                     launchOwnsChapterRefresh = false
                     if syncReason != nil || !launchRefreshes {
-                        syncThenRefreshChapters(syncReason: syncReason)
+                        syncThenRefreshChapters(bookStore: bookStore, syncReason: syncReason)
                     }
                 }
                 // Seamless iCloud: push/merge when leaving the app, in background time.
@@ -415,6 +440,16 @@ struct yuedu_appApp: App {
     /// A module link or a source-import link, from the system (`onOpenURL`) or from a source's
     /// `java.openUrl`; anything else is ignored.
     private func handleImportLink(_ url: URL) {
+        guard let bookStore = launch.bookStore else {
+            pendingImports.append(url)
+            return
+        }
+        if url.isFileURL {
+            let importer = SharedImportQueueDrainer.shared
+            importer.bind(bookStore: bookStore)
+            Task { await importer.openFile(url) }
+            return
+        }
         if case .module(let address) = BookSourceImportDeepLink.target(from: url) {
             RuleModuleLinkPresenter.present(address)
             return
@@ -428,7 +463,7 @@ struct yuedu_appApp: App {
     /// changes every online book it finds new chapters for: run together, it voided the very
     /// merge that brings another device's reading progress, which then waited for a later
     /// sync. `metadataFill` changes the shelf in the foreground too and is not ordered here.
-    private func syncThenRefreshChapters(syncReason: String?) {
+    private func syncThenRefreshChapters(bookStore: BookStore, syncReason: String?) {
         Task {
             if ICloudSyncManager.isConfigured, let syncReason {
                 do {

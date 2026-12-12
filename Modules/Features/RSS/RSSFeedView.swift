@@ -38,17 +38,32 @@ struct RSSSmartFeedView: View {
         return f
     }()
 
-    private var articles: [RSSArticleRecord] {
-        filter.apply(to: store.articles(for: kind), query: searchText)
+    private struct TimelineKey: Equatable {
+        let kind: RSSSmartFeedKind
+        let revision: UInt64
+        let day: Date?
     }
 
-    private var unreadCount: Int {
-        store.unreadCount(for: kind)
+    private struct SearchKey: Equatable {
+        let timeline: TimelineKey?
+        let filter: RSSArticleTimelineFilter
+        let query: String
     }
+
+    @State private var loadedKey: TimelineKey?
+    @State private var timeline: RSSStore.Timeline?
+    @State private var articles: [RSSArticleRecord] = []
+    @State private var hasResults = false
 
     var body: some View {
+        let key = TimelineKey(kind: kind, revision: store.sourceBrowseRevision,
+                              day: kind == .today ? Calendar.current.startOfDay(for: .now) : nil)
+        let search = SearchKey(timeline: loadedKey, filter: filter, query: searchText)
+        let unreadCount = timeline?.unread ?? 0
         Group {
-            if articles.isEmpty {
+            if !hasResults {
+                ProgressView()
+            } else if articles.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: kind.systemImage)
                         .font(DSFont.largeTitle)
@@ -61,7 +76,7 @@ struct RSSSmartFeedView: View {
             } else {
                 List {
                     ForEach(articles) { article in
-                        if let source = store.source(id: article.sourceId) {
+                        if let source = timeline?.sources[article.sourceId] {
                             Button {
                                 store.markRead(articleId: article.id, isRead: true)
                                 selectedArticleID = article.id
@@ -113,6 +128,20 @@ struct RSSSmartFeedView: View {
             RSSArticleReaderView(articleID: articleID)
         }
         .rssFeedSearchBarIfAvailable(searchText: $searchText)
+        .task(id: key) {
+            guard loadedKey != key else { return }
+            let result = await store.timeline(for: key.kind)
+            guard !Task.isCancelled, key.revision == store.sourceBrowseRevision else { return }
+            timeline = result
+            loadedKey = key
+        }
+        .task(id: search) {
+            guard let timeline, search.timeline == key else { return }
+            let matches = await search.filter.search(timeline.records, query: search.query)
+            guard !Task.isCancelled, loadedKey == key, key.revision == store.sourceBrowseRevision else { return }
+            articles = matches
+            hasResults = true
+        }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
@@ -141,11 +170,13 @@ struct RSSSmartFeedView: View {
                     Divider()
 
                     Button {
-                        store.markAllRead(smartFeed: kind)
+                        if let timeline, loadedKey == key {
+                            store.markAllRead(articleIDs: timeline.records.map(\.id))
+                        }
                     } label: {
                         Label(localized("標記全部已讀"), systemImage: "checkmark.circle")
                     }
-                    .disabled(unreadCount == 0)
+                    .disabled(unreadCount == 0 || loadedKey != key)
                 } label: {
                     Label(localized("篩選"), systemImage: "line.3.horizontal.decrease")
                         .labelStyle(.iconOnly)
@@ -459,6 +490,11 @@ enum RSSArticleTimelineFilter: String, CaseIterable, Identifiable {
         }
     }
 
+    @concurrent
+    func search(_ records: [RSSArticleRecord], query: String) async -> [RSSArticleRecord] {
+        apply(to: records, query: query)
+    }
+
     func apply(to records: [RSSArticleRecord], query: String = "") -> [RSSArticleRecord] {
         let filtered: [RSSArticleRecord]
         switch self {
@@ -665,6 +701,12 @@ private extension View {
 
 extension URL: @retroactive Identifiable {
     public var id: String { absoluteString }
+}
+
+#Preview("未读智能订阅") {
+    NavigationStack {
+        RSSSmartFeedView(kind: .allUnread)
+    }
 }
 
 #Preview("Today") {

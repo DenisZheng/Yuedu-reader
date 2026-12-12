@@ -319,7 +319,7 @@ extension ReaderView {
                 chapterIndex: idx,
                 usesCoreText: usesCoreTextEPUB,
                 loadState: readerViewModel.chapterState(for: idx),
-                isContentAvailable: isChapterContentAvailable(at: idx),
+                isContentAvailable: readerViewModel.isChapterContentAvailable(at: idx),
                 isLayoutAvailable: engine.chapterPagination(forSpine: idx, charOffset: charOffset) != nil
             )
             ensureChapterReady(chapterIndex: idx, priority: .jump)

@@ -68,7 +68,11 @@ private struct BookReaderContent: View {
     /// This open has moved the book to the front of 繼續閱讀 and 最近閱讀 (`onAppear`).
     @State private var stampedOpen = false
 
-    private var book: ReadingBook? { store.readingBook(id: bookId) }
+    @State private var preparedBookID: UUID?
+    private var book: ReadingBook? { store.readingRecord(id: bookId) }
+    private var waitingForChapters: Bool {
+        book?.isOnline == true && preparedBookID != bookId && !store.chaptersPrepared(for: bookId)
+    }
 
     var body: some View {
         Group {
@@ -79,6 +83,8 @@ private struct BookReaderContent: View {
                     onClose: closeReader
                 )
             } else if book?.isConvertedAtImport == true && !conversionReady {
+                ReaderPreparingView(error: nil, onRetry: {}, onClose: closeReader)
+            } else if waitingForChapters {
                 ReaderPreparingView(error: nil, onRetry: {}, onClose: closeReader)
             } else if isAudiobook {
                 if playsUnderNowPlayingBar {
@@ -111,6 +117,14 @@ private struct BookReaderContent: View {
             Button(localized("取消"), role: .cancel) { resourceFailureAlert.dismiss() }
         } message: { failure in
             Text(failure.message)
+        }
+        .task(id: bookId) {
+            guard book?.isOnline == true, preparedBookID != bookId else { return }
+            if !store.chaptersPrepared(for: bookId) {
+                await store.prepareReaderChapters(for: bookId)
+            }
+            guard !Task.isCancelled else { return }
+            preparedBookID = bookId
         }
         .task(id: retryGeneration) {
             guard book?.remoteSource != nil else { return }
@@ -160,7 +174,7 @@ private struct BookReaderContent: View {
             }
             handAudiobookToNowPlayingBar()
         }
-        .onChange(of: isAudiobook) { _, _ in handAudiobookToNowPlayingBar() }
+        .onChange(of: isAudiobook && !waitingForChapters) { _, _ in handAudiobookToNowPlayingBar() }
         .onDisappear {
             let releasedLastReader = ReadingResourceUsage.shared.release(bookID: bookId, ownerID: resourceOwnerID)
             if holdsCache {
@@ -208,7 +222,7 @@ private struct BookReaderContent: View {
     }
 
     private func handAudiobookToNowPlayingBar() {
-        guard playsUnderNowPlayingBar, let book else { return }
+        guard playsUnderNowPlayingBar, !waitingForChapters, let book else { return }
         AppLogger.info("⟐ audiobook \(bookId) in a reader pushed in a tab: handed to the now-playing bar")
         if !NowPlayingHub.shared.openIfAudiobook(book, store: store) {
             AppLogger.error("⟐ audiobook \(bookId) could not open out of the now-playing bar; closing its reader")
@@ -337,6 +351,10 @@ struct BookOpenFailureView: View {
             }
         }
     }
+}
+
+#Preview("打开在线书目录") {
+    ReaderPreparingView(error: nil, onRetry: {}, onClose: {})
 }
 
 #Preview("Preparing · reader's surface") {

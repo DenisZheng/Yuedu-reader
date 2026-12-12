@@ -575,7 +575,8 @@ final class VideoPlaybackController {
             return
         case .rss(let store, let articleID, let attachmentKey, _):
             if let articleID {
-                store.updateMediaProgress(articleID: articleID, attachmentKey: attachmentKey, position: currentTime, duration: duration > 0 ? duration : nil)
+                store.updateMediaProgress(articleID: articleID, attachmentKey: attachmentKey, position: currentTime,
+                                          duration: duration > 0 ? duration : nil, force: force)
             }
             return
         case .book(_, persists: false):

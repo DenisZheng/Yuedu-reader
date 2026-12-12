@@ -356,6 +356,17 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
 
     // MARK: Chapter loading
 
+    private func preparePages(_ package: ChapterPackage, at index: Int, token: UUID) async -> [FixedPage]? {
+        guard loadToken == token, !Task.isCancelled else { return nil }
+        let pages = await MangaChapterParser.preparePages(
+            from: package.content, headers: headers,
+            localDir: MangaChapterParser.chapterDirectory(bookId: book.id, chapterIndex: index),
+            imageDecoder: imageDecoder
+        )
+        guard loadToken == token, !Task.isCancelled else { return nil }
+        return pages
+    }
+
     private func loadChapter(at index: Int, startPage: Int) {
         guard chapters.indices.contains(index) else { return }
         chapterIndex = index
@@ -383,11 +394,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
             do {
                 let package = try await self.chapterFetcher.fetchChapter(
                     book: self.book, chapterIndex: index, priority: .immediate, store: self.store)
-                guard self.loadToken == token else { return }
-                let localDir = MangaChapterParser.chapterDirectory(bookId: self.book.id, chapterIndex: index)
-                let pages = MangaChapterParser.pages(
-                    from: package.content, headers: self.headers, localDir: localDir, imageDecoder: self.imageDecoder
-                )
+                guard let pages = await self.preparePages(package, at: index, token: token) else { return }
                 self.state.isLoading = false
                 guard !pages.isEmpty else {
                     self.state.errorMessage = localized("未找到圖片")
@@ -698,12 +705,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         do {
             let package = try await chapterFetcher.fetchChapter(
                 book: book, chapterIndex: nextIndex, priority: .immediate, store: store)
-            let localDir = MangaChapterParser.chapterDirectory(bookId: book.id, chapterIndex: nextIndex)
-            let pages = MangaChapterParser.pages(
-                from: package.content, headers: headers, localDir: localDir, imageDecoder: imageDecoder
-            )
-            // Another chapter opened meanwhile: this one belongs to a strip that is gone.
-            guard loadToken == token else { return nil }
+            guard let pages = await preparePages(package, at: nextIndex, token: token),
+                  heldChapters.nextToAppend == nextIndex else { return nil }
             if !pages.isEmpty {
                 heldChapters.append(nextIndex, pageCount: pages.count)
                 currentPages.append(contentsOf: pages)
@@ -725,12 +728,8 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         do {
             let package = try await chapterFetcher.fetchChapter(
                 book: book, chapterIndex: prevIndex, priority: .immediate, store: store)
-            let localDir = MangaChapterParser.chapterDirectory(bookId: book.id, chapterIndex: prevIndex)
-            let pages = MangaChapterParser.pages(
-                from: package.content, headers: headers, localDir: localDir, imageDecoder: imageDecoder
-            )
-            // Another chapter opened meanwhile: this one belongs to a strip that is gone.
-            guard loadToken == token else { return nil }
+            guard let pages = await preparePages(package, at: prevIndex, token: token),
+                  heldChapters.previousToPrepend == prevIndex else { return nil }
             if !pages.isEmpty {
                 heldChapters.prepend(prevIndex, pageCount: pages.count)
                 currentPages.insert(contentsOf: pages, at: 0)
@@ -830,6 +829,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         let nextIndex = chapterIndex + 1
         guard nextIndex < chapters.count, nextIndex != prefetchedNextChapter else { return }
         prefetchedNextChapter = nextIndex
+        let token = loadToken
 
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
@@ -849,11 +849,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
                 if self.prefetchedNextChapter == nextIndex { self.prefetchedNextChapter = nil }
                 return
             }
-            guard !Task.isCancelled else { return }
-            let localDir = MangaChapterParser.chapterDirectory(bookId: book.id, chapterIndex: nextIndex)
-            let pages = MangaChapterParser.pages(
-                from: package.content, headers: headers, localDir: localDir, imageDecoder: imageDecoder
-            )
+            guard let pages = await preparePages(package, at: nextIndex, token: token) else { return }
             let prefetchCount = min(3, pages.count)
             guard prefetchCount > 0 else { return }
             FixedPageImageLoader.prefetch(

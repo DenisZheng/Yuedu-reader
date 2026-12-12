@@ -28,6 +28,29 @@ struct RSSMediaProgressCaptureTests {
         }
     }
 
+    @Test("每五秒采样更新内存，按播放进度合并写入，退出时补写最后一段")
+    func periodicWriteBudget() async throws {
+        try await withFixture { _, store, articleID, root in
+            try await store.flushPersistence()
+            let file = "rss_article_status.json"
+            let initial = store.writeCounts[file, default: 0]
+            for position in stride(from: 5, through: 125, by: 5) {
+                store.updateMediaProgress(articleID: articleID, attachmentKey: "primary", position: Double(position), force: false)
+                #expect(store.mediaProgress(articleID: articleID, attachmentKey: "primary")?.position == Double(position))
+                // 等已经提交的任务落盘，不主动要求保存未提交的采样。
+                await store.performRefreshBatch {}
+            }
+            let writes = store.writeCounts[file, default: 0] - initial
+            print("MEDIA_SCALE samples=25 writes=\(writes)")
+            #expect(writes == 4)
+            store.updateMediaProgress(articleID: articleID, attachmentKey: "primary", position: 125)
+            await store.performRefreshBatch {}
+            #expect(store.writeCounts[file, default: 0] - initial == 5)
+            let reopened = RSSStore(storageDirectory: root)
+            #expect(reopened.mediaProgress(articleID: articleID, attachmentKey: "primary")?.position == 125)
+        }
+    }
+
     @Test("加载尚未就绪时关闭不覆盖原恢复位置")
     func loadingClosePreservesResumePosition() async throws {
         try await withFixture(initialPosition: 1.25) { controller, store, articleID, _ in

@@ -743,40 +743,27 @@ struct RSSListView: View {
         showImportResult = true
     }
 
-    private func importOPML(_ result: Result<[URL], Error>) {
+    private func importOPML(_ pending: RSSOPMLDeferredImport) async {
         do {
-            guard let url = try result.get().first else { return }
-            let shouldStopAccessing = url.startAccessingSecurityScopedResource()
-            defer {
-                if shouldStopAccessing {
-                    url.stopAccessingSecurityScopedResource()
-                }
+            let input: RSSOPMLParser.Input
+            switch pending {
+            case .file(let result):
+                guard let url = try result.get().first else { return }
+                input = .file(url)
+            case .data(let data):
+                input = .data(data)
             }
-
-            let data = try Data(contentsOf: url)
-            importOPMLData(data)
+            let ids = try await store.importOPML(input)
+            importMessage = String(format: localized("已匯入 %d 個訂閱源"), ids.count)
+            showImportResult = true
+            if !ids.isEmpty { await RSSFeedRefreshService.refreshAll(store: store, sourceIDs: ids) }
+        } catch is CancellationError {
+            return
         } catch {
-            importMessage = String(format: localized("OPML 匯入失敗：%@"), error.localizedDescription)
+            let reason = (error as? RSSImportService.Issue)?.message ?? error.localizedDescription
+            importMessage = String(format: localized("OPML 匯入失敗：%@"), reason)
             showImportResult = true
         }
-    }
-
-    private func importOPMLData(_ data: Data) {
-        do {
-            let sources = try RSSOPMLParser.parse(data: data)
-            let addedSources = store.addSourcesReturningAdded(sources)
-            importMessage = String(format: localized("已匯入 %d 個訂閱源"), addedSources.count)
-            showImportResult = true
-            Task { await refreshImportedSources(addedSources) }
-        } catch {
-            importMessage = String(format: localized("OPML 匯入失敗：%@"), error.localizedDescription)
-            showImportResult = true
-        }
-    }
-
-    @MainActor
-    private func refreshImportedSources(_ sources: [RSSSource]) async {
-        await RSSFeedRefreshService.refreshAll(store: store, sourceIDs: Set(sources.map(\.id)))
     }
 
     /// A link another app owns opens through `UIApplication`, not the environment's
@@ -902,12 +889,7 @@ struct RSSListView: View {
     private func presentPendingOPMLImportAfterSheetDismissal() {
         guard let pendingOPMLImport else { return }
         self.pendingOPMLImport = nil
-        switch pendingOPMLImport {
-        case .file(let result):
-            importOPML(result)
-        case .data(let data):
-            importOPMLData(data)
-        }
+        Task { await importOPML(pendingOPMLImport) }
     }
 }
 
@@ -1335,7 +1317,9 @@ struct RSSOPMLImportSheet: View {
         defer { isLoading = false }
 
         do {
-            let (data, response) = try await URLSession.trusting.data(from: url)
+            let (data, response) = try await BoundedResponseLoader.load(
+                URLRequest(url: url), session: .trusting, limit: RSSImportService.Limits().bytesPerDocument, transport: "rss.opml"
+            )
             if let httpResponse = response as? HTTPURLResponse,
                !(200...299).contains(httpResponse.statusCode) {
                 throw URLError(.badServerResponse)

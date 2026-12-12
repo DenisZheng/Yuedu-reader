@@ -2375,3 +2375,75 @@ bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVers
 - Xcode 27.2，iPhone 18 Pro Max 模拟器（iOS 27.2）：`Test run with 119 tests in 10 suites passed after 14.677 seconds`，`** TEST SUCCEEDED **`，0 失败、0 跳过。
 - `ruby scripts/check_localizations.rb` 通过（`Resources/*.lproj/Localizable.strings` 5 文件 4415 键）；`git diff --check` 通过。
 - 日志位于本地 `.git/upstream-batch-20261212/`。未验证真机、iOS 17 运行时或真实音频来电打断。回退只需还原相对 `2e20413c` 的本次工作区文件，不涉及书库或持久格式迁移。
+
+## 启动、阅读、搜索与 RSS 性能回归（2026-12-12）
+
+审查区间 `82047d24...dfd5e2bf`，修复基点 `dfd5e2bf`。Xcode 27.2（27B52），iPhone 18 Pro Max 模拟器，iOS 27.2，Debug，隔离文件与本机合成输入。下列耗时为单次观测。主线程下次能执行任务的时间、数据准备时间和首屏可操作时间是三个不同的指标。
+
+按确认的统一等待策略，App 并行准备书架和 RSS，只在两库就绪后进入主界面，期间显示原生加载提示并暂存外部导入链接。系统后台刷新先注册；通知动作、角标和后台刷新等 RSS 就绪后执行。同步构造入口保留给需要立即读取的调用方，App 启动不走该入口。
+
+| 场景 | 修复前 | 修复后与验证范围 |
+| --- | --- | --- |
+| 书架启动，110 本约 133 MB 旧式内嵌目录 | 同步读入 7,628 ms，另一次重开同步等写盘 822 ms | 综合回归后台准备 7,737 ms，发布 1 ms；主线程下一次响应 0.77 ms。写入中重开总计 901 ms，主线程下一次响应 0.29 ms，保留最后进度。大库仍需等待加载 |
+| RSS 启动，3,000 篇 | 同步构造 26.48 ms | 构造 0.015 ms，后台读取及索引 26 ms；加载时标记已读，重开保留原有与新增两条状态 |
+| 批删 100 本在线书 | 书架发布、写入各 100 次，主线程 114 ms | 各 1 次，约 1 ms，按书籍 ID 清理在线缓存。另测已读书批删，最近阅读更新从 100 次降到 1 次，保留最新 10 本；混合删除保留远程阅读记录，清理关联版本 |
+| 打开 2,000 章的书 | 路由同步读取约 8.32 ms | 路由只取摘要，约 0.008 ms；目录后台读取约 9 ms |
+| 搜索准备 1,000 个书源 | 主线程等待 459 ms | 异步准备总计 461 ms，复用约 0.015 ms；切换范围、取消搜索不提交过期结果 |
+| 漫画 121 页解析与离线检查 | 检查期间主线程未让出 | 后台解析，检查期间主线程可响应，前后章和预取检查加载标识 |
+| 在线文本跨章校验 | 三章重复检查约 7 ms | 已验证状态查询约 0.008 ms，新正文仍异步核验；翻页、滚动、直排均能跳入未下载章 |
+| OPML 导入 308 个源 | 配置修订 309 次 | 后台读取、解析和比较，源及分组各发布 1 次，重复导入不写盘 |
+| 普通 Feed 自动发现 | 合成 HTML 触发 13 个请求 | 原页面加最多 5 个不同候选，合计 6 个请求，解析在后台，复用响应上限 |
+| 智能列表搜索 3,000 篇 | 4 次搜索约 157 ms | 复用有序列表与来源索引，综合回归约 38 ms；另测万篇文章未读数每次约 0.03 ms |
+| RSS 视频进度 | 25 次常规采样写 25 次 | 常规写 4 次，最终强制保存后共 5 次，覆盖暂停、退出和进入后台 |
+| RSS 刷新中 3 个源调用 `source.put` | 文章与运行时变量各写 3 次 | 同批各写 1 次，重新打开后状态完整 |
+
+**307 源规模复核**：原始审查、综合回归和两次单跑均为 1,228 次本机请求、两页共 3,070 篇、文章写 2 次、不变刷新写 0 次。综合回归主队列最大等待 112.39 ms（1,485 次采样），两次单跑 82.56 / 31.03 ms（1,521 / 1,209 次采样），原始审查 1.64 ms。两次单跑采样驻留内存增量约 155 / 159 MB，进程峰值约 859 / 863 MB。最后一次测试命令前后，8 逻辑核主机的一分钟负载为 12.01 / 155.39。写入次数稳定，延迟和内存波动原因未确定，不能据此认定刷新更流畅或更省内存。
+
+**复现命令**（Bash，使用仓库的串行测试脚本）：
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+common=(-disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile)
+suites=(
+  BookChapterStorageTests BookStoreMainThreadWaitTests BookStoreShelfRecoveryTests
+  BookStoreMetadataWriteBudgetTests BookDeletionPersistenceTests BookStoreSyncEncodingTests
+  BookReaderSettingsStoreTests SearchRecentsTests ShelfVersionSwitchTests ShelfWorkTests
+  WebDAVRestoredShelfTests WebDAVRestoreSafetyTests ShelfRerenderBudgetTests
+  ReaderVideoPresentationTests RSSStoreTests RSSUnreadCountTests RSSBackgroundRefreshTests
+  RSSNotificationAuthorizationTests RSSWebDAVBackupTests RSSHomeRowVoiceOverActionsTests
+  S8ScaleAcceptanceTests RSSPageDecodingTests RSSMediaProgressCaptureTests RSSIdentityStateTests
+  RSSMediaPlaybackTests RSSImportServiceTests SharedImportQueueDrainerTests RSSFlowFixtureTests
+  RSSSourceManagementTests 'RSSToolbarVoiceOverTests/smartFeed()' SearchSourceScopeTests
+  UnifiedSearchTests ReaderViewModelChapterStateTests ReaderChapterPresentationTests
+  CoreTextScrollOnlineCacheTests TTSChapterStartPlanTests MangaChapterParserTests
+  FixedPageNextChapterPrefetchTests FixedPageImageSchedulingTests FixedPageImageDecodeTests
+  FixedPageWebtoonImageContinuityTests
+)
+args=()
+for suite in "${suites[@]}"; do args+=("-only-testing:yuedu appTests/$suite"); done
+TEST_RUNNER_SHELF_RENDER_SCALE_TESTS=1 TEST_RUNNER_YUEDU_SHELF_BENCHMARK=1 \
+  bash scripts/xctest.sh -- "${common[@]}" "${args[@]}"
+bash scripts/xctest.sh -- "${common[@]}" -only-testing:'yuedu appTests/S8ScaleAcceptanceTests'
+```
+
+界面测试前在两个独立终端分别启动 [阅读样本](../../scripts/reader_chrome_fixture.py) 和 [搜索样本](../../scripts/search_selection_fixture.py)，仅监听本机；验证结束后停止这两个测试服务。
+
+```bash
+# 终端一
+python3 -I -c 'import runpy; f=runpy.run_path("scripts/reader_chrome_fixture.py"); f["Handler"].log_message=lambda *args: None; f["ThreadingHTTPServer"](("127.0.0.1",f["PORT"]),f["Handler"]).serve_forever()'
+# 终端二
+python3 -I scripts/search_selection_fixture.py
+# 回到设置了 common 的测试终端
+bash scripts/xctest.sh -- "${common[@]}" \
+  -only-testing:'yuedu appUITests/BookshelfReaderResumeUITests/testReadBookStaysOpenFromShelfListAndExplore' \
+  -only-testing:'yuedu appUITests/RSSSourceHomeUITests/testTreeSearchOpensSourceInCollapsedFolder' \
+  -only-testing:'yuedu appUITests/RSSSourceHomeUITests/testGridSearchAcrossHundredsOfSourcesRestoresGroup' \
+  -only-testing:'yuedu appUITests/SearchStreamingSelectionUITests' \
+  -only-testing:'yuedu appUITests/ReaderOnlineChapterJumpUITests'
+```
+
+- 综合回归：`Test run with 342 tests in 40 suites passed`，另有 XCTest `Executed 2 tests, with 0 failures`。两次规模单跑均为 `Test run with 2 tests in 1 suite passed`，参数覆盖 1 源与 307 源。
+- 界面联测：`Executed 8 tests, with 0 failures`，覆盖书架和探索恢复阅读、订阅树及方格搜索、搜索进行中及暂停时进入详情、三种排版跳章。界面联测后补了已读批删记录合并，由综合回归覆盖。以上测试命令均以 `** TEST SUCCEEDED **` 结束。
+- 本地日志：`.git/perf-fixes.rFvgcm/`，基线 `.git/performance-audit.mwzT0H/`。未做真机 Release Instruments、iOS 17、iPad 或系统冷启动文件投递实测。此前打包的无签名 3.0.5 (10) 不含本轮改动。
+- 回退：仅撤回相对 `dfd5e2bf` 的本轮模块、启动入口、对应测试和本节记录。启动入口与两库就绪逻辑一起回退；保留版本配置与本地源包，不需转换存储格式。

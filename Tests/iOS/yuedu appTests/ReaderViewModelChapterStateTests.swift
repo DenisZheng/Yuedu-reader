@@ -39,6 +39,27 @@ struct ReaderViewModelChapterStateTests {
         #expect(await fetcher.fetchCount(for: 0) == 0)
     }
 
+    @Test("翻页判断当前章和邻章复用已验证状态，重置后不再可用")
+    func warmChapterWindow() async throws {
+        let book = makeBook(chapterCount: 3)
+        let fetcher = MockChapterFetcher()
+        let viewModel = makeViewModel(chapterFetcher: fetcher)
+        for index in 0..<3 {
+            await fetcher.setCached(chapterIndex: index)
+            await viewModel.ensureChapterReady(book: book, chapterIndex: index, priority: .immediate, store: nil)
+            #expect(await viewModel.confirmReadyChapter(index, book: book) == true)
+        }
+        let start = ContinuousClock.now
+        let available = [1, 0, 2].map { viewModel.isChapterContentAvailable(at: $0) }
+        print("CHAPTER_SCALE checks=3 elapsed=\(start.duration(to: .now))")
+        #expect(available == [true, true, true])
+        viewModel.resetChapterState(for: 1)
+        #expect(!viewModel.isChapterContentAvailable(at: 1))
+        #expect(await viewModel.confirmReadyChapter(1, book: book) == nil)
+        #expect(viewModel.isChapterContentAvailable(at: 0))
+        #expect(await fetcher.fetchCount(for: 1) == 0)
+    }
+
     @Test("cached review metadata is inspected without a chapter fetch")
     func cachedReviewMetadataDoesNotFetch() async throws {
         let fetcher = MockChapterFetcher()

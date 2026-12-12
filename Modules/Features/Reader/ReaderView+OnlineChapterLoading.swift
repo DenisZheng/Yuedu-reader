@@ -66,7 +66,12 @@ extension ReaderView {
                     manuallyRefreshingChapterIndex = nil
                 }
             }
-            applyChapterRefreshAction(for: chapterIndex, newState: newState)
+            if newState == .ready, let book {
+                Task { @MainActor in
+                    guard let available = await readerViewModel.confirmReadyChapter(chapterIndex, book: book) else { return }
+                    applyChapterRefreshAction(for: chapterIndex, contentAvailable: available)
+                }
+            }
         }
     }
 
@@ -155,25 +160,13 @@ extension ReaderView {
         ensureChapterReady(chapterIndex: chapterIndex, priority: .jump)
     }
 
-    func applyChapterRefreshAction(for chapterIndex: Int, newState: ChapterLoadState) {
-        let contentAvailable = isChapterContentAvailable(at: chapterIndex)
-        if newState == .ready {
-            if contentAvailable {
-                chapterConsistencyRecoveryAttempts[chapterIndex] = nil
-            } else {
-                if manuallyRefreshingChapterIndex == chapterIndex {
-                    manuallyRefreshingChapterIndex = nil
-                }
-                if chapterIndex == currentChapterIndex {
-                    recoverInconsistentChapterOnce(chapterIndex)
-                }
-            }
+    func applyChapterRefreshAction(for chapterIndex: Int, contentAvailable: Bool) {
+        guard contentAvailable else {
+            if manuallyRefreshingChapterIndex == chapterIndex { manuallyRefreshingChapterIndex = nil }
+            if chapterIndex == currentChapterIndex { recoverInconsistentChapterOnce(chapterIndex) }
+            return
         }
-        #if DEBUG
-        AppLogger.render("[StateDebug] applyRefreshAction ch=\(chapterIndex) newState=\(newState) contentAvailable=\(contentAvailable) currentCh=\(currentChapterIndex)")
-        #endif
-
-        guard newState == .ready, contentAvailable else { return }
+        chapterConsistencyRecoveryAttempts[chapterIndex] = nil
         guard epubRenderer.engine != nil || epubRenderer.scrollEngine != nil else {
             pendingChapterContentReplacements.remove(chapterIndex)
             if chapterIndex == currentChapterIndex {

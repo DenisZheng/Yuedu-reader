@@ -285,7 +285,7 @@ final class SharedImportQueueDrainer: ObservableObject {
     private let importDataOverride: ((Data) throws -> Int)?
     private let fetchURL: (URL) async throws -> Data
     private let importBookFileOverride: ((URL) async throws -> Int)?
-    private let importOPMLData: (Data) throws -> Int
+    private let importOPMLData: (Data) async throws -> Int
     private let importLegadoRSSData: ((Data) throws -> Int)?
     private let importReplaceRuleData: (Data) async throws -> Int
     private weak var bookStore: BookStore?
@@ -301,9 +301,8 @@ final class SharedImportQueueDrainer: ObservableObject {
             try await RSSImportService.download($0, maximumBytes: BookSourceStore.maxImportBytes)
         },
         importBookFile: ((URL) async throws -> Int)? = nil,
-        importOPMLData: @escaping (Data) throws -> Int = { data in
-            let sources = try RSSOPMLParser.parse(data: data)
-            return RSSStore.shared.addSourcesReturningAdded(sources).count
+        importOPMLData: @escaping (Data) async throws -> Int = { data in
+            try await RSSStore.shared.importOPML(.data(data)).count
         },
         importLegadoRSSData: ((Data) throws -> Int)? = nil,
         importReplaceRuleData: @escaping (Data) async throws -> Int = {
@@ -477,7 +476,7 @@ final class SharedImportQueueDrainer: ObservableObject {
         case .bookSource(let data, let ext):
             return .init(count: try importBookSources(data, fileExtension: ext), category: .bookSource)
         case .rssOPML(let data):
-            return .init(count: try importOPMLData(data), category: .rss)
+            return .init(count: try await importOPMLData(data), category: .rss)
         case .rssLegadoJSON(let data):
             if let importLegadoRSSData { return .init(count: try importLegadoRSSData(data), category: .rss) }
             return try await reviewRSS(.data(data))
@@ -525,7 +524,7 @@ final class SharedImportQueueDrainer: ObservableObject {
         case .bookSource(let ext):
             return .bookSource(try BookSourceStore.importData(contentsOf: url), fileExtension: ext)
         case .rssOPML:
-            return .rssOPML(try Data(contentsOf: url))
+            return .rssOPML(try RSSOPMLParser.read(url))
         case .rssLegadoJSON:
             return .rssLegadoJSON(try Data(contentsOf: url))
         case .replaceRules:
@@ -562,7 +561,7 @@ final class SharedImportQueueDrainer: ObservableObject {
         case .bookSource(let ext):
             return .init(count: try importBookSources(data, fileExtension: ext), category: .bookSource)
         case .rssOPML:
-            return .init(count: try importOPMLData(data), category: .rss)
+            return .init(count: try await importOPMLData(data), category: .rss)
         case .rssLegadoJSON:
             if let importLegadoRSSData { return .init(count: try importLegadoRSSData(data), category: .rss) }
             return try await reviewRSS(.data(data))

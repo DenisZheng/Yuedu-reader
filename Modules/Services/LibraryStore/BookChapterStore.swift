@@ -54,6 +54,11 @@ final class BookChapterStore: Sendable {
         directoryURL.appendingPathComponent("\(bookID.uuidString).json")
     }
 
+    /// 已确认无目录也算准备完毕，不需要再次访问文件系统。
+    func isLoaded(_ id: UUID) -> Bool {
+        state.withLock { $0.entries[id] != nil }
+    }
+
     /// The book's list, read from its file the first time it is asked for.
     func chapters(for bookID: UUID) -> [OnlineChapterRef]? {
         if let cached = state.withLock({ state -> Entry? in

@@ -107,6 +107,15 @@ final class ReaderViewModel: ObservableObject {
         availableChapterIndexes.contains(chapterIndex)
     }
 
+    /// 新到达的正文仍要核验实际缓存，换源或失效后丢弃旧核验结果。
+    func confirmReadyChapter(_ index: Int, book: ReadingBook) async -> Bool? {
+        let generation = chapterListGeneration
+        guard chapterStates[index] == .ready else { return nil }
+        let valid = await chapterFetcher.isChapterCached(book: book, chapterIndex: index)
+        guard !Task.isCancelled, generation == chapterListGeneration, chapterStates[index] == .ready else { return nil }
+        return valid
+    }
+
     func configure(
         chapterFetcher: ChapterFetching,
         offlineDownloadManager: any OfflineDownloadManaging

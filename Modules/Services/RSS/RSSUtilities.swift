@@ -15,6 +15,15 @@ struct RSSFeedInfo: Codable, Equatable {
 }
 
 enum RSSFeedDiscovery {
+    // 与候选验证共用请求上限，避免错误网页拖住整批串行刷新。
+    private static let candidateLimit = 5
+
+    static func candidates(in data: Data, baseURL: URL) async -> [URL] {
+        SourcePerfTrace.span("rss.feed.discovery", "main=\(Thread.isMainThread) bytes=\(data.count)") {
+            feedURLs(inHTML: data, baseURL: baseURL, limit: candidateLimit)
+        }
+    }
+
     static func isProbablyHTML(_ data: Data) -> Bool {
         data.isProbablyHTML
     }
@@ -28,13 +37,20 @@ enum RSSFeedDiscovery {
         return type == .rss || type == .atom || type == .jsonFeed || type == .rssInJSON
     }
 
-    static func feedURLs(inHTML data: Data, baseURL: URL) -> [URL] {
+    static func feedURLs(inHTML data: Data, baseURL: URL, limit: Int = .max) -> [URL] {
         guard let html = HTMLResponseDecoder.decode(data: data, response: nil),
               let document = try? SwiftSoup.parse(html, baseURL.absoluteString) else {
             return fallbackFeedURLs(for: baseURL)
         }
 
         var urls: [URL] = []
+        var seen: Set<URL> = [baseURL]
+        func append(_ href: String) {
+            guard let url = URL(string: href, relativeTo: baseURL)?.absoluteURL,
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  seen.insert(url).inserted else { return }
+            urls.append(url)
+        }
 
         // Phase 1: <head> <link> elements
         let headLinks = (try? document.head()?.select("link[rel]").array()) ?? []
@@ -53,11 +69,8 @@ enum RSSFeedDiscovery {
             let looksLikeFeed = type.isEmpty && hrefLooksLikeFeed(href)
             guard isFeedType || looksLikeFeed else { continue }
 
-            if let url = URL(string: href, relativeTo: baseURL)?.absoluteURL,
-               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-               !urls.contains(url) {
-                urls.append(url)
-            }
+            append(href)
+            if urls.count == limit { return urls }
         }
 
         // Phase 2: <body> <a> links (for pages without proper <head> declarations)
@@ -68,11 +81,8 @@ enum RSSFeedDiscovery {
                 let lower = href.lowercased()
                 guard lower.contains("feed") || lower.contains("rss") || lower.contains("atom")
                         || lower.hasSuffix(".xml") else { continue }
-                if let url = URL(string: href, relativeTo: baseURL)?.absoluteURL,
-                   ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                   !urls.contains(url) {
-                    urls.append(url)
-                }
+                append(href)
+                if urls.count == limit { return urls }
             }
         }
 
@@ -88,7 +98,7 @@ enum RSSFeedDiscovery {
         request.timeoutInterval = 10
         RSSRequestFactory.applyHeaders(to: &request)
         do {
-            let (data, _) = try await URLSession.trusting.data(for: request)
+            let (data, _) = try await BoundedResponseLoader.load(request, session: .trusting, transport: "rss.verify")
             return data.count >= 128 && isDefinitelyFeed(data)
         } catch {
             return false
@@ -98,7 +108,8 @@ enum RSSFeedDiscovery {
     /// Filter a list of candidate feed URLs to only those that are actually feeds.
     static func verifiedFeedURLs(from candidates: [URL]) async -> [URL] {
         var verified: [URL] = []
-        for candidate in candidates.prefix(5) {
+        for candidate in candidates.prefix(candidateLimit) {
+            guard !Task.isCancelled else { break }
             if await verifyFeedURL(candidate) {
                 verified.append(candidate)
             }
@@ -322,6 +333,45 @@ enum RSSOPMLParserError: LocalizedError {
 }
 
 enum RSSOPMLParser {
+    enum Input: Sendable {
+        case file(URL)
+        case data(Data)
+    }
+
+    static func read(_ url: URL) throws -> Data {
+        do {
+            return try DocumentImportReader.read(url, maximumBytes: RSSImportService.Limits().bytesPerDocument)
+        } catch DocumentImportReader.Failure.tooLarge {
+            throw RSSImportService.Issue.responseTooLarge
+        }
+    }
+
+    @concurrent
+    static func sources(from input: Input) async throws -> [RSSSource] {
+        try Task.checkCancellation()
+        return try SourcePerfTrace.span("rss.opml.parse", "main=\(Thread.isMainThread)") {
+            let data: Data
+            switch input {
+            case .file(let url):
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                data = try read(url)
+            case .data(let payload):
+                guard payload.count <= RSSImportService.Limits().bytesPerDocument else {
+                    throw RSSImportService.Issue.responseTooLarge
+                }
+                data = payload
+            }
+            return try parse(data: data)
+        }
+    }
+
+    @concurrent
+    static func prepare(_ sources: [RSSSource], snapshot: RSSImportService.Snapshot) async throws -> RSSImportService.Changes {
+        try Task.checkCancellation()
+        return snapshot.adding(sources)
+    }
+
     static func parse(data: Data) throws -> [RSSSource] {
         let parser = RSSOPMLXMLParser()
         let sources = parser.parse(data: data)

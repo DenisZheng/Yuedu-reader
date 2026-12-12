@@ -27,6 +27,8 @@ enum RSSFeedRefreshService {
         },
         onProgress: @MainActor (Int, Int) -> Void = { _, _ in }
     ) async -> Bool {
+        await store.waitUntilLoaded()
+        guard !Task.isCancelled else { return false }
         let succeeded = await store.performRefreshBatch {
             await refreshEach(store: store, sourceIDs: sourceIDs, makeFetcher: makeFetcher, notify: notify, onProgress: onProgress)
         }
@@ -110,8 +112,9 @@ final class RSSBackgroundRefresh {
     }
 
     private func handle(_ task: BGTask) {
-        schedule()
         let work = Task {
+            await RSSStore.shared.waitUntilLoaded()
+            schedule()
             let succeeded = await RSSFeedRefreshService.refreshAll()
             task.setTaskCompleted(success: succeeded && !Task.isCancelled)
         }

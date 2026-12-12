@@ -59,6 +59,17 @@ struct RSSBackgroundRefreshTests {
         #expect(RSSRefreshHTTPStub.paths.withLock { $0 } == ["/fail", "/ok"])
     }
 
+    @Test("普通订阅发现排除自己、去重且最多尝试五个候选")
+    func boundedDiscovery() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let fetcher = fixture.makeFetcher()
+        await fetcher.fetchItems(from: RSSSource(id: "html", name: "HTML", url: "https://rss.invalid/discover"))
+        let paths = RSSRefreshHTTPStub.paths.withLock { $0 }
+        #expect(paths == ["/discover", "/rss0", "/rss1", "/rss2", "/rss3", "/rss4"])
+        #expect(fetcher.error != nil && fetcher.webPageFallbackURL != nil)
+    }
+
     @Test("expiration cancellation stops the in-flight request and does not fetch the next feed")
     func cancellationStopsRefresh() async throws {
         let fixture = try Fixture()
@@ -122,6 +133,32 @@ struct RSSBackgroundRefreshTests {
         }
     }
 
+    @Test("脚本写入源变量不提前提交前一源的文章")
+    func runtimeWritesJoinRefreshBatch() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let ids = ["first", "second", "third"]
+        for id in ids {
+            var source = RSSSource(id: id, name: id, url: "https://rss.invalid/\(id)")
+            source.singleUrl = false
+            source.loginCheckJs = "source.put('checked',String(result.code()));result"
+            fixture.store.addSource(source)
+        }
+        try await fixture.store.flushPersistence()
+        #expect(await RSSFeedRefreshService.refreshAll(store: fixture.store, makeFetcher: fixture.makeFetcher, notify: { _, _ in }))
+        let writes = fixture.store.writeCounts
+        #expect(writes["rss_articles.json"] == 1)
+        #expect(writes["rss_runtime_variables.json"] == 1)
+        let reopened = RSSStore(storageDirectory: fixture.root)
+        for id in ids {
+            #expect(reopened.variables(for: id)["checked"] == "200")
+            #expect(reopened.articles(for: id).count == 1)
+        }
+        #expect(await RSSFeedRefreshService.refreshAll(store: fixture.store, makeFetcher: fixture.makeFetcher, notify: { _, _ in }))
+        #expect(fixture.store.writeCounts["rss_articles.json"] == writes["rss_articles.json"])
+        #expect(fixture.store.writeCounts["rss_runtime_variables.json"] == writes["rss_runtime_variables.json"])
+    }
+
     @Test("a refresh cut short by its background task expiring keeps the feeds it merged")
     func cancelledRefreshKeepsMergedFeeds() async throws {
         let fixture = try Fixture()
@@ -182,7 +219,18 @@ private final class RSSRefreshHTTPStub: URLProtocol {
         Self.paths.withLock { $0.append(url.path) }
         _ = Self.events.withLock { $0?.yield(url.path) }
         if url.path == "/wait" { return }
-        let status = url.path == "/fail" ? 503 : 200
+        if url.path == "/discover" {
+            let links = (["discover", "rss0"] + (0..<12).map { "rss\($0)" }).map {
+                "<link rel='alternate' type='application/rss+xml' href='/\($0)'>"
+            }.joined()
+            let body = "<!doctype html><html><head>\(links)</head><body>Test</body></html>"
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let status = url.path == "/fail" || url.path.hasPrefix("/rss") ? 503 : 200
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/rss+xml", "ETag": "fixture-v1"])!
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>

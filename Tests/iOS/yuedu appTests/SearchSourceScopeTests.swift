@@ -40,6 +40,35 @@ struct SearchSourceScopeTests {
         )
     }
 
+    @Test("冷启动的自选搜索不阻塞主线程，书源更新后旧范围失效")
+    @MainActor
+    func preparedSelection() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sources = (0..<1000).map { makeSource(name: "s\($0)", url: "https://search.invalid/\($0)", enabled: $0 != 2) }
+        try JSONEncoder().encode(sources).write(to: directory.appendingPathComponent("book_sources.json"))
+        let scope = SearchSourceScope(mode: .custom, selectedSourceURLs: [sources[1].bookSourceUrl, sources[2].bookSourceUrl])
+        let store = BookSourceStore(directory: directory)
+        #expect(!store.isLoaded)
+        let start = ContinuousClock.now
+        var yielded = false
+        Task { @MainActor in yielded = true }
+        let result = await scope.prepare(in: store)
+        let selection = try #require(result)
+        #expect(yielded && store.isLoaded)
+        let ready = ContinuousClock.now
+        let selections = (0..<20).map { _ in selection.selected.count }
+        print("SEARCH_SCALE count=1000 asyncTotal=\(start.duration(to: .now)) reuse=\(ready.duration(to: .now))")
+        #expect(selection.enabled.count == 999)
+        #expect(selections.allSatisfy { $0 == 1 })
+        #expect(selection.selected.first?.bookSourceUrl == sources[1].bookSourceUrl)
+        store.replaceSources([sources[0]])
+        #expect(selection.key.revision != store.mutationRevision)
+        let refreshed = await scope.prepare(in: store)
+        #expect(refreshed?.selected.isEmpty == true)
+    }
+
     @Test("source URL keeps custom selection stable across a new UUID")
     func sourceURLSurvivesIdentityChange() {
         let original = makeSource(name: "Original", url: "https://stable.test")

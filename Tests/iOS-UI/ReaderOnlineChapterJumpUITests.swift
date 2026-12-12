@@ -92,9 +92,17 @@ final class ReaderOnlineChapterJumpUITests: XCTestCase {
             XCTAssertTrue(row.waitForExistence(timeout: 5))
             XCTAssertTrue(row.isHittable)
             XCTAssertEqual(row.value as? String == "未下載", uncached)
-            XCTAssertEqual(row.frame.height > row.frame.width, vertical)
-            // 不能用 row.tap()，系统可能自动选中标题，漏掉文字与云朵之间的空白。
-            row.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5)).tap()
+            // 按同一帧的行位置点击空白，避免 XCUI 合成点击时再次解析复用行得到无限坐标。
+            let frame = row.frame
+            let screen = app.frame
+            XCTAssertEqual(frame.height > frame.width, vertical)
+            let point = CGPoint(x: frame.minX + frame.width * 0.55, y: frame.midY)
+            guard !frame.isEmpty, screen.contains(point) else {
+                XCTFail("目录行点击位置不可见：\(frame)")
+                return
+            }
+            app.coordinate(withNormalizedOffset: CGVector(dx: (point.x - screen.minX) / screen.width,
+                                                         dy: (point.y - screen.minY) / screen.height)).tap()
             XCTAssertTrue(search.waitForNonExistence(timeout: 5), "点击第 \(number) 章空白处后目录没有关闭")
             XCTAssertTrue(body(number).waitForExistence(timeout: 10), "目录关闭后没有显示第 \(number) 章正文")
         }

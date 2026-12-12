@@ -69,8 +69,13 @@ final class BookReaderSettingsStore {
     // MARK: Book lifecycle
 
     func removeSettings(for bookID: UUID) {
-        guard settingsByBook.removeValue(forKey: bookID) != nil else { return }
-        save()
+        removeSettings(for: [bookID])
+    }
+
+    func removeSettings(for bookIDs: Set<UUID>) {
+        let count = settingsByBook.count
+        for id in bookIDs { settingsByBook.removeValue(forKey: id) }
+        if settingsByBook.count != count { save() }
     }
 
     /// Gives `survivorID` the settings of `mergedID` when they are the later choice: the

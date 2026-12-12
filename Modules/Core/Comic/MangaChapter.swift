@@ -270,6 +270,17 @@ enum MangaChapterParser {
 
     /// Build pages, attaching request headers (per-image headers override the source defaults).
     /// Offline files are trusted only when a complete manifest matches the current image list.
+    /// 解析 HTML 和逐页校验离线文件都不能占用主线程，取消与合法空章分开。
+    @concurrent
+    static func preparePages(
+        from content: String, headers: [String: String], localDir: URL, imageDecoder: FixedPageImageDecoder? = nil
+    ) async -> [FixedPage]? {
+        guard !Task.isCancelled else { return nil }
+        return SourcePerfTrace.span("reader.manga.pages", "main=\(Thread.isMainThread)") {
+            pages(from: content, headers: headers, localDir: localDir, imageDecoder: imageDecoder)
+        }
+    }
+
     static func pages(
         from content: String,
         headers: [String: String],

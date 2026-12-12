@@ -22,7 +22,7 @@ final class RSSNotificationManager: Sendable {
     // MARK: - Start
 
     @MainActor
-    func start(store: RSSStore = .shared) {
+    func start() {
         let alreadyStarted = isStarted.withLock { started in
             defer { started = true }
             return started
@@ -31,7 +31,12 @@ final class RSSNotificationManager: Sendable {
 
         registerCategories()
         // 本地通知不注册 APNs；系统权限只在「订阅通知」的用户操作中请求。
-        updateBadge(unreadCount: store.totalUnreadCount())
+        Task {
+            let store = RSSStore.shared
+            await store.waitUntilLoaded()
+            updateBadge(unreadCount: store.totalUnreadCount())
+            RSSBackgroundRefresh.shared.schedule()
+        }
     }
 
     // MARK: - Badge
@@ -99,15 +104,16 @@ final class RSSNotificationManager: Sendable {
     }
 
     @MainActor
-    func handleNotificationAction(articleID: String?, actionIdentifier: String) {
+    func handleNotificationAction(articleID: String?, actionIdentifier: String, store: RSSStore = .shared) async {
         guard let articleID else {
             return
         }
+        await store.waitUntilLoaded()
         switch actionIdentifier {
         case Constants.markReadActionIdentifier:
-            RSSStore.shared.markRead(articleId: articleID, isRead: true)
+            store.markRead(articleId: articleID, isRead: true)
         case Constants.markStarredActionIdentifier:
-            RSSStore.shared.toggleFavorite(articleId: articleID)
+            store.toggleFavorite(articleId: articleID)
         case Constants.openActionIdentifier, UNNotificationDefaultActionIdentifier:
             break // Handled by SceneDelegate deep link
         default:
@@ -187,9 +193,8 @@ final class RSSAppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
         MainThreadMonitor.shared.start()
         CrashContext.breadcrumb("app launch (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
         UNUserNotificationCenter.current().delegate = self
-        RSSNotificationManager.shared.start()
         RSSBackgroundRefresh.shared.register()
-        RSSBackgroundRefresh.shared.schedule()
+        RSSNotificationManager.shared.start()
         return true
     }
 
@@ -216,11 +221,9 @@ final class RSSAppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
         didReceive response: UNNotificationResponse
     ) async {
         let action = RSSNotificationManager.articleAction(from: response)
-        await MainActor.run {
-            RSSNotificationManager.shared.handleNotificationAction(
-                articleID: action.articleID,
-                actionIdentifier: action.actionIdentifier
-            )
-        }
+        await RSSNotificationManager.shared.handleNotificationAction(
+            articleID: action.articleID,
+            actionIdentifier: action.actionIdentifier
+        )
     }
 }

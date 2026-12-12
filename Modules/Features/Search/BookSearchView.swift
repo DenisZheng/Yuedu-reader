@@ -260,7 +260,18 @@ struct BookSearchView: View {
         editedSessionScope ?? sessionScope ?? scopeStore.scope
     }
 
-    var enabledSources: [BookSource] { sourceStore.enabledSources }
+    @State private var prepared: SearchSourceScope.Selection?
+    @State private var pendingSearch: (query: String, othersAnswer: Bool)?
+
+    private var scopeKey: SearchSourceScope.Key {
+        .init(revision: sourceStore.mutationRevision, scope: activeScope)
+    }
+
+    private var selection: SearchSourceScope.Selection? {
+        prepared?.key == scopeKey ? prepared : nil
+    }
+
+    private var enabledSources: [BookSource] { selection?.enabled ?? [] }
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -375,6 +386,15 @@ struct BookSearchView: View {
             )
         }
         .onSubmit(of: .search) { submit() }
+        .task(id: scopeKey) {
+            guard selection == nil, let result = await activeScope.prepare(in: sourceStore),
+                  result.key == scopeKey else { return }
+            prepared = result
+            if let pending = pendingSearch {
+                pendingSearch = nil
+                if pending.query == trimmedQuery { submitSources(othersAnswer: pending.othersAnswer) }
+            }
+        }
         .task(id: showsCombinedResults ? trimmedQuery : "") {
             await shelfSearch.search(showsCombinedResults ? trimmedQuery : "", in: bookStore)
         }
@@ -390,6 +410,7 @@ struct BookSearchView: View {
             }
         }
         .onChange(of: query) { _, newValue in
+            if pendingSearch?.query != trimmedQuery { pendingSearch = nil }
             // Mirror the old clear button: emptying the field resets the search.
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 submittedQuery = ""
@@ -411,7 +432,7 @@ struct BookSearchView: View {
             aggregator.setResultPresentationActive(scenePhase == .active)
             if !initialQuery.isEmpty && query.isEmpty {
                 query = initialQuery
-                doSearch()
+                submitSources(othersAnswer: false)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -479,7 +500,7 @@ struct BookSearchView: View {
         case .custom:
             return String(
                 format: localized("已選 %d 個來源配置"),
-                activeScope.resolvedSources(from: enabledSources).count
+                selection?.selected.count ?? 0
             )
         }
     }
@@ -596,7 +617,9 @@ struct BookSearchView: View {
 
     @ViewBuilder
     private var hintView: some View {
-        if enabledSources.isEmpty, !offersPublicLibraries {
+        if selection == nil, !offersPublicLibraries || pendingSearch != nil {
+            ProgressView()
+        } else if enabledSources.isEmpty, !offersPublicLibraries {
             ContentUnavailableView {
                 UnavailableLabel(localized("尚未設置來源配置"), systemImage: "exclamationmark.triangle")
             } description: {
@@ -623,15 +646,15 @@ struct BookSearchView: View {
         } else {
             scopeStore.save(newScope)
         }
+        pendingSearch = nil
         submittedQuery = ""
         needsSearchResubmission = !trimmedQuery.isEmpty
         aggregator.cancelAndClear()
     }
 
-    private func doSearch() {
+    private func doSearch(_ sources: [BookSource]) {
         let q = trimmedQuery
         guard !q.isEmpty else { return }
-        let sources = activeScope.resolvedSources(from: enabledSources)
         guard !sources.isEmpty else {
             errorMsg = activeScope.mode == .custom
                 ? localized("請至少選擇一個可用來源配置")
@@ -645,9 +668,7 @@ struct BookSearchView: View {
         aggregator.search(query: q, sources: sources)
     }
 
-    /// The keyboard's Search: the saved libraries with Gutenberg where it is offered, the
-    /// modules, Open Library and the sources. Ignored while the source library is still being
-    /// read, so a large library is not taken for none.
+    /// 本地书源还在加载时，其他搜索仍可先开始。
     private func submit() {
         // At the tab's root, the parts that answer on submit are asked first, whatever the
         // sources do.
@@ -659,10 +680,20 @@ struct BookSearchView: View {
                 othersAnswer = true
             }
         }
-        switch SearchSubmitPlan.decide(hasSources: !enabledSources.isEmpty, sourcesLoaded: sourceStore.isLoaded,
+        submitSources(othersAnswer: othersAnswer)
+    }
+
+    private func submitSources(othersAnswer: Bool) {
+        guard !trimmedQuery.isEmpty else { return }
+        guard let selection else {
+            pendingSearch = (trimmedQuery, othersAnswer)
+            return
+        }
+        pendingSearch = nil
+        switch SearchSubmitPlan.decide(hasSources: !selection.enabled.isEmpty, sourcesLoaded: sourceStore.isLoaded,
                                        othersAnswer: othersAnswer) {
         case .sources:
-            doSearch()
+            doSearch(selection.selected)
         case .othersOnly:
             // Nothing to ask of the sources; the list's empty state waits for the others.
             submittedQuery = trimmedQuery
@@ -724,6 +755,13 @@ extension SearchBook: Hashable {
     }
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
+    }
+}
+
+#Preview("自选书源搜索") {
+    NavigationStack {
+        BookSearchView(sessionScope: SearchSourceScope(mode: .custom))
+            .environmentObject(BookStore())
     }
 }
 

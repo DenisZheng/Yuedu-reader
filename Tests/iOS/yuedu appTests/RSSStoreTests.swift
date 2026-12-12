@@ -229,6 +229,41 @@ struct RSSStoreTests {
         #expect(store.status(for: item.id) == nil)
     }
 
+    @Test("OPML 批量导入只发布一次并按组接续排序，重复导入不写盘")
+    func opmlBatch() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RSSStore(storageDirectory: root)
+        store.addSource(RSSSource(name: "old", url: "https://opml.invalid/old", sortOrder: 7, sourceGroup: "A"))
+        try await store.flushPersistence()
+        let start = store.configurationRevision
+        let links = (0..<307).map { "<outline text='item' xmlUrl='https://opml.invalid/\($0)'/>" }.joined()
+        let document = """
+        <opml version="2.0"><body>
+        <outline text="A"><outline text="dup" xmlUrl="https://opml.invalid/old"/>\(links)</outline>
+        <outline text="B"><outline text="root" xmlUrl="https://opml.invalid/b"/></outline>
+        </body></opml>
+        """
+        let data = Data(document.utf8)
+        let file = root.appendingPathComponent("fixture.opml")
+        try data.write(to: file)
+        let before = ContinuousClock.now
+        let added = try await store.importOPML(.file(file))
+        let publications = store.configurationRevision - start
+        print("OPML_SCALE added=\(added.count) revisions=\(publications) elapsed=\(before.duration(to: .now))")
+        #expect(publications == 2)
+        #expect(added.count == 308)
+        #expect(store.sources[1].sortOrder == 8)
+        #expect(store.sources[307].sortOrder == 314)
+        #expect(store.sources.last?.sortOrder == 0)
+        #expect(store.folders.map(\.name) == ["A", "B"])
+        let writes = store.writeCounts
+        let second = try await store.importOPML(.data(data))
+        #expect(second.isEmpty)
+        #expect(store.writeCounts == writes)
+        #expect(RSSStore(storageDirectory: root).sources.count == 309)
+    }
+
     @Test("OPML parser imports outline feeds and exporter keeps xmlUrl")
     func opmlParserImportsAndExportsSources() throws {
         let opml = """
@@ -402,6 +437,84 @@ struct RSSStoreTests {
         #expect(updatedSource.homepageURL == "https://nytimes.com")
         #expect(updatedSource.faviconURL == "https://nytimes.com/vi-assets/static-assets/favicon-4bf96cb6a1093748bf5b3c429accb9b4.ico")
         #expect(store.articles(for: source.id).map(\.id) == [item.id])
+    }
+
+    @Test("三千条智能订阅内连续筛选保留时间顺序和源，已读后重建")
+    func smartFeedSearchScale() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RSSStore(storageDirectory: root)
+        let sources = store.addSourcesReturningAdded((0..<30).map {
+            RSSSource(id: "feed\($0)", name: "feed\($0)", url: "https://smart.invalid/\($0)")
+        })
+        await store.performRefreshBatch {
+            for source in sources {
+                let items = (0..<100).map { index in
+                    RSSItem(id: "item\(index)", title: "Item \(index)", link: "\(source.url)/\(index)",
+                            pubDate: Date(timeIntervalSince1970: Double(index)), description: "Summary",
+                            author: nil, sourceId: source.id)
+                }
+                _ = store.mergeFetchedItems(items, for: source.id)
+            }
+        }
+        let start = ContinuousClock.now
+        let timeline = await store.timeline(for: .allUnread)
+        var counts = [Int]()
+        for query in ["i", "item", "item 9", "item 99"] {
+            let rows = await RSSArticleTimelineFilter.all.search(timeline.records, query: query)
+            counts.append(rows.count)
+            #expect(rows.first?.title == "Item 99")
+        }
+        print("SMART_SCALE articles=3000 searches=4 elapsed=\(start.duration(to: .now))")
+        #expect(counts == [3000, 3000, 330, 30])
+        #expect(timeline.records.allSatisfy { timeline.sources[$0.sourceId]?.name == $0.sourceId })
+        #expect(timeline.unread == 3000)
+        let first = try #require(timeline.records.first)
+        store.markRead(articleId: first.id, isRead: true)
+        let updated = await store.timeline(for: .allUnread)
+        #expect(updated.unread == 2999)
+        #expect(!updated.records.contains(where: { $0.id == first.id }))
+        try await store.flushPersistence()
+    }
+
+    @Test("冷启动后台重建文章索引，通知与读者共用首次加载结果")
+    func coldStart() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let initial = RSSStore(storageDirectory: root)
+        let feeds = initial.addSourcesReturningAdded((0..<30).map {
+            RSSSource(id: "source\($0)", name: "source\($0)", url: "https://cold.invalid/\($0)")
+        })
+        await initial.performRefreshBatch {
+            for feed in feeds {
+                let items = (0..<100).map { i in
+                    RSSItem(id: "\(feed.id)-\(i)", title: "文章\(i)", link: "\(feed.url)/\(i)", sourceId: feed.id)
+                }
+                _ = initial.mergeFetchedItems(items, for: feed.id)
+            }
+        }
+        let article = try #require(initial.articles(for: "source0").first)
+        initial.markRead(articleId: article.id, isRead: true)
+        try await initial.flushPersistence()
+        let second = try #require(initial.articles(for: "source1").first)
+        let start = ContinuousClock.now
+        let reopened = RSSStore(storageDirectory: root, loadInBackground: true)
+        let initTime = start.duration(to: .now)
+        let immediatelyReady = reopened.sources.count
+        async let ready: Void = reopened.waitUntilLoaded()
+        await RSSNotificationManager.shared.handleNotificationAction(
+            articleID: second.id, actionIdentifier: "RSS_MARK_READ", store: reopened
+        )
+        await ready
+        print("RSS_COLD count=3000 init=\(initTime) total=\(start.duration(to: .now))")
+        #expect(immediatelyReady == 0)
+        #expect(reopened.sources.count == 30)
+        #expect(reopened.totalUnreadCount() == 2998)
+        #expect(reopened.article(id: article.id)?.isRead == true)
+        #expect(reopened.article(id: second.id)?.isRead == true)
+        try await reopened.flushPersistence()
+        #expect(reopened.writeCounts["rss_article_status.json"] == 1)
+        #expect(RSSStore(storageDirectory: root).totalUnreadCount() == 2998)
     }
 
     @Test("store search matches title summary and source name")
