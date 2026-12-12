@@ -97,6 +97,31 @@ struct ParsedFeedInfo: Sendable {
 
 // MARK: - RSS Source
 
+/// RSS 源内文章列表排序方式；缺省时标准 Feed 按最新发布，规则源按源默认顺序。
+enum RSSArticleSortOrder: String, CaseIterable, Identifiable, Codable, Sendable {
+    case newestFirst
+    case oldestFirst
+    case sourceOrder
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .newestFirst: return localized("最新發布")
+        case .oldestFirst: return localized("最早發布")
+        case .sourceOrder: return localized("來源預設順序")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .newestFirst: return "arrow.down.circle"
+        case .oldestFirst: return "arrow.up.circle"
+        case .sourceOrder: return "list.number"
+        }
+    }
+}
+
 /// RSS类型单独建模；未知整数保留，不与书源类型或书籍位标记混用。
 struct RSSContentType: RawRepresentable, Codable, Equatable, Sendable {
     var rawValue: Int
@@ -169,6 +194,7 @@ struct RSSSource: Codable, Identifiable, Equatable, Sendable {
     var cacheFirst: Bool?
     var showWebLog: Bool?
     var enableReadRecord: Bool?
+    var articleSortOrder: RSSArticleSortOrder?
     /// 仅未知字段与显式null的规范JSON，已知有值字段仍由上方属性唯一持有。
     var preservedLegadoFields: Data?
     /// 标准Feed发现的地址不是源身份，不能覆盖sourceKey或Legado模板/选项。
@@ -176,6 +202,9 @@ struct RSSSource: Codable, Identifiable, Equatable, Sendable {
     var sourceKey: String { url }
 
     var isLegadoRuleBased: Bool { ruleArticles != nil && !(ruleArticles?.isEmpty ?? true) }
+    var effectiveArticleSortOrder: RSSArticleSortOrder {
+        articleSortOrder ?? (isLegadoRuleBased ? .sourceOrder : .newestFirst)
+    }
     var displayFaviconURL: String? { faviconURL ?? sourceIcon }
 
     /// Non-empty sortUrl means the source has Legado category tabs.
@@ -376,6 +405,7 @@ struct RSSItem: Codable, Identifiable, Sendable {
     var title: String
     var link: String
     var pubDate: Date?
+    var pubDateText: String?
     var dateModified: Date?
     var description: String
     var contentHTML: String = ""
@@ -390,6 +420,7 @@ struct RSSItem: Codable, Identifiable, Sendable {
          title: String,
          link: String,
          pubDate: Date? = nil,
+         pubDateText: String? = nil,
          dateModified: Date? = nil,
          description: String = "",
          contentHTML: String = "",
@@ -405,6 +436,7 @@ struct RSSItem: Codable, Identifiable, Sendable {
         self.title = title
         self.link = link
         self.pubDate = pubDate
+        self.pubDateText = pubDateText
         self.dateModified = dateModified
         self.description = description
         self.contentHTML = contentHTML
@@ -526,6 +558,7 @@ struct RSSArticleRecord: Codable, Identifiable, Equatable, Sendable {
     var summary: String
     var contentHTML: String
     var pubDate: Date?
+    var pubDateText: String?
     var dateModified: Date?
     var author: String?
     var imageURL: String?
@@ -547,6 +580,7 @@ struct RSSArticleRecord: Codable, Identifiable, Equatable, Sendable {
         case summary
         case contentHTML
         case pubDate
+        case pubDateText
         case dateModified
         case author
         case imageURL
@@ -581,6 +615,7 @@ struct RSSArticleRecord: Codable, Identifiable, Equatable, Sendable {
         summary = try container.decode(String.self, forKey: .summary)
         contentHTML = try container.decodeIfPresent(String.self, forKey: .contentHTML) ?? ""
         pubDate = try container.decodeIfPresent(Date.self, forKey: .pubDate)
+        pubDateText = try container.decodeIfPresent(String.self, forKey: .pubDateText)
         dateModified = try container.decodeIfPresent(Date.self, forKey: .dateModified)
         author = try container.decodeIfPresent(String.self, forKey: .author)
         imageURL = try container.decodeIfPresent(String.self, forKey: .imageURL)
@@ -616,6 +651,7 @@ struct RSSArticleRecord: Codable, Identifiable, Equatable, Sendable {
         summary = item.description
         contentHTML = item.contentHTML
         pubDate = item.pubDate
+        pubDateText = item.pubDateText
         dateModified = item.dateModified
         author = item.author
         imageURL = item.imageURL

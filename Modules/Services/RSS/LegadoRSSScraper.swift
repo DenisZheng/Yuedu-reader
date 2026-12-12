@@ -91,7 +91,8 @@ enum LegadoRSSScraper {
                                                   redirectURL: finalURL, bindings: ["rssArticle": article], stage: "rss.article") { engine -> RSSItem? in
                 let title = RSSContentSanitizer.cleanText(engine.getString(ruleStr: source.ruleTitle))
                 article.title = title
-                let date = parseDate(engine.getString(ruleStr: source.rulePubDate))
+                let rawPubDate = engine.getString(ruleStr: source.rulePubDate).trimmingCharacters(in: .whitespacesAndNewlines)
+                let date = RSSDateParser.parse(rawPubDate)
                 let description = (source.ruleDescription ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "" : engine.getString(ruleStr: source.ruleDescription)
                 let image = engine.getOptionalURL(ruleStr: source.ruleImage)
@@ -99,7 +100,8 @@ enum LegadoRSSScraper {
                 article.link = link
                 let finalTitle = RSSContentSanitizer.cleanText(article.title)
                 guard !finalTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                var item = RSSItem(id: link.isEmpty ? finalTitle : link, title: finalTitle, link: link, pubDate: date,
+                var item = RSSItem(id: link.isEmpty ? finalTitle : link, title: finalTitle, link: link,
+                                   pubDate: date, pubDateText: rawPubDate.isEmpty ? nil : rawPubDate,
                                    description: description.isEmpty ? "" : RSSContentSanitizer.summary(from: description),
                                    contentHTML: description, imageURL: image.isEmpty ? nil : image, sourceId: source.id)
                     .identified(sourceID: source.id, scope: scope)
@@ -220,29 +222,6 @@ enum LegadoRSSScraper {
         let head = beforeSlash.split(separator: ",", maxSplits: 1).first ?? ""
         if head.contains("."), !head.contains(" ") { return "https://" + trimmed }
         return trimmed
-    }
-
-    private static let dateFormatters: [DateFormatter] = {
-        ["EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, d MMM yyyy HH:mm:ss Z",
-         "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ssZ", "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-         "yyyy-MM-dd'T'HH:mm:ssXXXXX", "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX", "yyyy-MM-dd", "yyyy/MM/dd HH:mm:ss",
-         "yyyy/MM/dd", "MM-dd HH:mm", "MM/dd/yyyy", "dd/MM/yyyy"].map { format in
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = format
-            return formatter
-        }
-    }()
-
-    private static func parseDate(_ string: String) -> Date? {
-        let value = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return nil }
-        for formatter in dateFormatters { if let date = formatter.date(from: value) { return date } }
-        if let epoch = Double(value) {
-            if epoch > 1_000_000_000_000 { return Date(timeIntervalSince1970: epoch / 1000) }
-            if epoch > 1_000_000_000 { return Date(timeIntervalSince1970: epoch) }
-        }
-        return nil
     }
 }
 

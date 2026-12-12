@@ -194,6 +194,7 @@ enum RSSImportService {
                 source.sortOrder = old.sortOrder
                 source.customOrder = old.customOrder
                 source.newArticleNotificationsEnabled = old.newArticleNotificationsEnabled
+                source.articleSortOrder = old.articleSortOrder
                 source.homepageURL = old.homepageURL
                 source.customRule = old.customRule
                 source.resolvedFeedURL = old.resolvedFeedURL

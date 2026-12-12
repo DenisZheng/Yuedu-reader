@@ -1484,15 +1484,18 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
         let rawHTML = currentItem["description"] ?? ""
         let htmlMeta = contentMetadata(from: rawHTML)
         let summary = RSSContentSanitizer.summary(from: rawHTML)
-        let pubDate = currentItem["pubDate"].flatMap { parseDate($0) } ?? htmlMeta.dateString.flatMap { parseDate($0) }
+        let rawDate = currentItem["pubDate"] ?? htmlMeta.dateString
+        let pubDate = rawDate.flatMap { parseDate($0) ?? RSSDateParser.parse($0) }
         let author = currentItem["author"].map { RSSContentSanitizer.cleanText($0) } ?? htmlMeta.author
         let rawImage = currentItem["imageURL"].flatMap { $0.isEmpty ? nil : $0 } ?? htmlMeta.imageURL
         let imageURL = rawImage.flatMap { URL(string: $0)?.upgradedToHTTPS().absoluteString }
         // The id stays the link as written, as earlier builds stored it: read/favorite
         // state is keyed by it. Only the stored link is resolved.
         let resolvedLink = resolveURL(link, relativeTo: articleLinkBase(homepage: feedHomepageURL, feedURL: feedURL))
+        let trimmedRawDate = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines)
         return RSSItem(id: stableID(title: cleanTitle, link: link), title: cleanTitle, link: resolvedLink,
-                       pubDate: pubDate, description: summary, contentHTML: rawHTML,
+                       pubDate: pubDate, pubDateText: trimmedRawDate?.isEmpty == false ? trimmedRawDate : nil,
+                       description: summary, contentHTML: rawHTML,
                        author: author, imageURL: imageURL, sourceId: sourceId)
     }
 

@@ -930,7 +930,8 @@ enum RSSArticleHTMLRenderer {
         let sourceHref = sourceURL.map { linkAttributes($0.absoluteString) } ?? ""
         let preferredLink = articleURL?.absoluteString ?? ""
         let preferredLinkAttributes = preferredLink.isEmpty ? "" : linkAttributes(preferredLink)
-        let dateText = article.pubDate.map { displayDateFormatter.string(from: $0) } ?? ""
+        let dateText = article.pubDate.map { displayDateFormatter.string(from: $0) }
+            ?? article.pubDateText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let feedLinkLine = #"<a class="feedlink"\#(sourceHref)>\#(sourceLabel)</a>"#
         let bylineHTML = byline.isEmpty ? "" : "<br />\(escape(byline))"
         let datelineHTML = dateText.isEmpty ? "" : #"<div class="articleDateline"><a\#(preferredLinkAttributes)>\#(escape(dateText))</a></div>"#

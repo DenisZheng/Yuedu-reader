@@ -206,6 +206,13 @@ final class RSSStore: ObservableObject {
         }
     }
 
+    func setArticleSortOrder(_ order: RSSArticleSortOrder, for sourceID: String) {
+        guard let index = sources.firstIndex(where: { $0.id == sourceID }) else { return }
+        guard sources[index].articleSortOrder != order else { return }
+        mutateSources(invalidating: []) { sources[index].articleSortOrder = order }
+        save([.sources])
+    }
+
     func addFolder(named name: String) -> Bool {
         guard let name = normalizedFolderName(name),
               !folders.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
@@ -395,10 +402,29 @@ final class RSSStore: ObservableObject {
 
     /// 分类/查询列表以持久owner的源顺序展示；空作用域绝不回退为全源缓存。
     func articles(for sourceID: String, scope: RSSArticleScope) -> [RSSArticleRecord] {
-        (cachedArticlesBySource[sourceID] ?? []).enumerated().compactMap { index, record in
+        articles(for: sourceID, scope: scope, sortOrder: .sourceOrder)
+    }
+
+    /// 按源内排序方式返回当前作用域条目；无法确定发布日期的条目放在末尾并保持原始顺序。
+    func articles(for sourceID: String, scope: RSSArticleScope, sortOrder: RSSArticleSortOrder) -> [RSSArticleRecord] {
+        let base = (cachedArticlesBySource[sourceID] ?? []).enumerated().compactMap { index, record -> RSSArticleRecord? in
             guard (record.scope ?? .feed) == scope, articleIndex.locations[record.id]?.index == index else { return nil }
             return record.applying(status: articleStatuses[record.id])
         }
+        guard sortOrder != .sourceOrder, base.count > 1 else { return base }
+        let indexed = base.enumerated().map { (offset: $0.offset, record: $0.element) }
+        return indexed.sorted { lhs, rhs in
+            switch (lhs.record.pubDate, rhs.record.pubDate) {
+            case let (l?, r?) where l != r:
+                return sortOrder == .newestFirst ? l > r : l < r
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                return lhs.offset < rhs.offset
+            }
+        }.map(\.record)
     }
 
     func articles(for sourceID: String) -> [RSSArticleRecord] {

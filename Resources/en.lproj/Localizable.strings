@@ -4827,3 +4827,13 @@
 "副文請求失敗，主要內容仍可使用。" = "The supplemental content request failed. The main content is still available.";
 "副文超過1 MiB上限，主要內容仍可使用。" = "Supplemental content exceeds the 1 MiB limit. The main content is still available.";
 "此副文格式尚不支援顯示，播放不受影響。" = "This supplemental content format cannot be displayed yet. Playback is unaffected.";
+
+/* RSS Date & Sorting */
+"排序方式" = "Sort By";
+"最新發布" = "Newest First";
+"最早發布" = "Oldest First";
+"來源預設順序" = "Source Order";
+"今天 %@" = "Today %@";
+"昨天" = "Yesterday";
+"昨天 %@" = "Yesterday %@";
+"收錄於 %@" = "Fetched %@";

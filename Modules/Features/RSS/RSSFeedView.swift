@@ -260,7 +260,7 @@ struct RSSFeedView: View {
         currentSource.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
     private var articles: [RSSArticleRecord] {
-        let records = store.articles(for: source.id, scope: session.scope)
+        let records = store.articles(for: source.id, scope: session.scope, sortOrder: currentSource.effectiveArticleSortOrder)
         return filter.apply(to: records, query: supportsRemoteSearch ? "" : searchText)
     }
     private var unreadCount: Int { store.unreadCount(for: source.id) }
@@ -299,6 +299,14 @@ struct RSSFeedView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    Picker(localized("排序方式"), selection: Binding(
+                        get: { currentSource.effectiveArticleSortOrder },
+                        set: { store.setArticleSortOrder($0, for: source.id) }
+                    )) {
+                        ForEach(RSSArticleSortOrder.allCases) { value in
+                            Label(value.title, systemImage: value.systemImage).tag(value)
+                        }
+                    }
                     Picker(localized("篩選"), selection: $filter) {
                         ForEach(RSSArticleTimelineFilter.allCases) { value in
                             Label(value.title, systemImage: value.systemImage).tag(value)
@@ -542,6 +550,10 @@ struct RSSArticleRow: View {
                         statusIndicator.frame(width: DSSpacing.sm, height: DSSpacing.sm)
                         Text(metadataText).font(DSFont.caption).foregroundStyle(DSColor.textSecondary).lineLimit(1)
                     }
+                    Text(dateDisplayText)
+                        .font(DSFont.caption)
+                        .foregroundStyle(DSColor.textSecondary)
+                        .lineLimit(1)
                 }
                 .padding(DSSpacing.sm)
             } else {
@@ -575,15 +587,15 @@ struct RSSArticleRow: View {
                                 .foregroundColor(DSColor.textSecondary)
                                 .lineLimit(1)
 
-                            if let pubDate = article.pubDate {
-                                Text("•")
-                                    .font(DSFont.caption)
-                                    .foregroundColor(DSColor.textSecondary)
-                                Text(timeFormatter.string(from: pubDate))
-                                    .font(DSFont.caption)
-                                    .foregroundColor(DSColor.textSecondary)
-                                    .lineLimit(1)
-                            }
+                            Text("•")
+                                .font(DSFont.caption)
+                                .foregroundColor(DSColor.textSecondary)
+                                .accessibilityHidden(true)
+                            Text(dateDisplayText)
+                                .font(DSFont.caption)
+                                .foregroundColor(DSColor.textSecondary)
+                                .lineLimit(1)
+                                .layoutPriority(1)
                         }
                         .padding(.top, 2)
                     }
@@ -628,6 +640,10 @@ struct RSSArticleRow: View {
             return "\(source.name) - \(author)"
         }
         return source.name
+    }
+
+    private var dateDisplayText: String {
+        RSSDateParser.displayText(pubDate: article.pubDate, pubDateText: article.pubDateText, fetchedAt: article.fetchedAt)
     }
 }
 
