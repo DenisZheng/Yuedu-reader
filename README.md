@@ -1,6 +1,6 @@
 # Yuedu
 
-> 当前仓库是独立 iOS Fork **LegadoPro**。副文、原生只读段评、LoginUiV2 和 Review 修复已于 2026-11-22 合入并推送 `main`。能力、验收边界与下一步以 [项目当前状态](docs/legado-alignment/STATUS.md) 为准；下文上游发行链接不是本 Fork 的发布产物，iCloud 在本版暂停。
+> 当前仓库是独立 iOS Fork **LegadoPro**。[3.0.5（10）源码更新说明](docs/release-notes/legadopro-3.0.5.md)涵盖订阅源搜索、大型书源导入、目录跳章、漫画加载和性能改进。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。本版暂停 iCloud，下方上游发行链接不提供本 Fork 的安装包。
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
