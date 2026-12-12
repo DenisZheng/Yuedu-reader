@@ -252,10 +252,16 @@ struct RSSFeedView: View {
         var authenticationRevision: UInt64
         var category: String?
         var search: String?
+        var isPrivateLocked: Bool
+    }
+    private var isPrivateLocked: Bool {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
+        return privacy.isRSSSourcePrivate(currentSource) && privacy.needsUnlockForPrivateContent
     }
     private var loadKey: LoadKey {
         .init(revision: store.runtimeRevision(for: source.id), authenticationRevision: store.authenticationRevision(for: source.id),
-              category: selectedSortEntry?.id, search: submittedSearch)
+              category: selectedSortEntry?.id, search: submittedSearch, isPrivateLocked: isPrivateLocked)
     }
     private var currentSource: RSSSource { store.source(id: source.id) ?? source }
     private var supportsRemoteSearch: Bool {
@@ -272,11 +278,15 @@ struct RSSFeedView: View {
     }
 
     var body: some View {
-        RSSArticleCollection(articles: session.openTarget == nil ? articles : [], presentation: articlePresentation,
-            header: { collectionHeader }, footer: { collectionFooter }, row: { articleButton($0) },
-            preloadDistance: currentSource.preload == true && articlePresentation == .masonry ? 5 : 1,
-            onNearEnd: { await session.preloadIfNeeded() })
-        .softScrollEdges()
+        let locked = isPrivateLocked
+        PrivateContentLockGate(isLocked: locked) {
+            RSSArticleCollection(articles: session.openTarget == nil ? articles : [], presentation: articlePresentation,
+                header: { collectionHeader }, footer: { collectionFooter }, row: { articleButton($0) },
+                preloadDistance: currentSource.preload == true && articlePresentation == .masonry ? 5 : 1,
+                onNearEnd: { await session.preloadIfNeeded() })
+            .softScrollEdges()
+            .refreshable { await refresh() }
+        }
         .toolbarTitleDisplayMode(.inline)
         .themedAppSurface(for: .rss)
         .hidesRootTabBar()
@@ -291,41 +301,46 @@ struct RSSFeedView: View {
         .onChange(of: searchText) { _, value in
             if value.isEmpty { submittedSearch = nil }
         }
-        .refreshable { await refresh() }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: DSSpacing.xs) {
                     Text(currentSource.name).font(DSFont.headline).lineLimit(1)
-                    Text(String(format: localized("%d 未讀"), unreadCount)).font(DSFont.caption)
+                    if !locked {
+                        Text(String(format: localized("%d 未讀"), unreadCount)).font(DSFont.caption)
+                    }
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker(localized("排序方式"), selection: Binding(
-                        get: { currentSource.effectiveArticleSortOrder },
-                        set: { store.setArticleSortOrder($0, for: source.id) }
-                    )) {
-                        ForEach(RSSArticleSortOrder.allCases) { value in
-                            Label(value.title, systemImage: value.systemImage).tag(value)
+            if !locked {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Picker(localized("排序方式"), selection: Binding(
+                            get: { currentSource.effectiveArticleSortOrder },
+                            set: { store.setArticleSortOrder($0, for: source.id) }
+                        )) {
+                            ForEach(RSSArticleSortOrder.allCases) { value in
+                                Label(value.title, systemImage: value.systemImage).tag(value)
+                            }
                         }
-                    }
-                    Picker(localized("篩選"), selection: $filter) {
-                        ForEach(RSSArticleTimelineFilter.allCases) { value in
-                            Label(value.title, systemImage: value.systemImage).tag(value)
+                        Picker(localized("篩選"), selection: $filter) {
+                            ForEach(RSSArticleTimelineFilter.allCases) { value in
+                                Label(value.title, systemImage: value.systemImage).tag(value)
+                            }
                         }
-                    }
-                    Button {
-                        Task { await refresh() }
+                        Button {
+                            Task { await refresh() }
+                        } label: {
+                            Label(localized("刷新訂閱"), systemImage: "arrow.clockwise")
+                        }.disabled(session.isLoading)
                     } label: {
-                        Label(localized("刷新訂閱"), systemImage: "arrow.clockwise")
-                    }.disabled(session.isLoading)
-                } label: {
-                    Label(localized("篩選"), systemImage: "line.3.horizontal.decrease")
-                        .labelStyle(.iconOnly)
+                        Label(localized("篩選"), systemImage: "line.3.horizontal.decrease")
+                            .labelStyle(.iconOnly)
+                    }
                 }
             }
         }
         .task(id: loadKey) {
+            // 锁定时不触发网络请求，解锁后 loadKey 变化再自动加载。
+            guard !loadKey.isPrivateLocked else { return }
             // 正文返回会再次启动 .task，但仍在同一次浏览会话内，不应重抓第 1 页。
             let key = loadKey
             guard key != handledLoadKey else { return }
@@ -334,7 +349,7 @@ struct RSSFeedView: View {
             if needsRefresh { await refresh() }
         }
         .onChange(of: session.openTarget) { _, target in
-            if let target, !autoOpenedWebPage { autoOpenedWebPage = true; show(target) }
+            if !isPrivateLocked, let target, !autoOpenedWebPage { autoOpenedWebPage = true; show(target) }
         }
         .onDisappear { session.cancel() }
     }

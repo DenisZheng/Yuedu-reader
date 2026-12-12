@@ -364,6 +364,7 @@ struct yuedu_appApp: App {
         // 冷启动时首个 active 可能早于读盘结束，数据相关的工作统一从就绪回调启动。
         .onChange(of: scenePhase) { _, newPhase in
             MainThreadMonitor.shared.notePhase(String(describing: newPhase))
+            BackgroundPrivacyShield.shared.update(scenePhase: newPhase)
             // Named so a stall on the way into the background says whether this
             // handler was it: the field's background stalls all read "no
             // instrumented span" (MainThreadStall, 3.0.0 (129)).

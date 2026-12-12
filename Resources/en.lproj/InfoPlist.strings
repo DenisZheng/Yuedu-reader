@@ -11,6 +11,8 @@
 
 "NSPhotoLibraryAddUsageDescription" = "Used to save book covers and the reading images you share to your photo library.";
 
+"NSFaceIDUsageDescription" = "Used to verify your identity when accessing private sources and hidden content.";
+
 /* Document and file-type names from Info.plist, keyed by the English value as
    Apple's own apps do: the CFBundleTypeName of CFBundleDocumentTypes, then the
    UTTypeDescription of each UTImportedTypeDeclarations entry. Shown as the

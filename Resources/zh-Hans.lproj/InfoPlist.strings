@@ -11,6 +11,8 @@
 
 "NSPhotoLibraryAddUsageDescription" = "用于将图书封面和阅读分享图片保存到相册。";
 
+"NSFaceIDUsageDescription" = "用于验证身份以访问私密来源和已隐藏内容。";
+
 /* Document and file-type names from Info.plist, keyed by the English value as
    Apple's own apps do: the CFBundleTypeName of CFBundleDocumentTypes, then the
    UTTypeDescription of each UTImportedTypeDeclarations entry. Shown as the

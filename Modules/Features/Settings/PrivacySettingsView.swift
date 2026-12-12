@@ -5,6 +5,7 @@ struct PrivacySettingsView: View {
     @Bindable private var privacy = PrivacySettingsStore.shared
     @State private var confirmClearSearch = false
     @State private var confirmClearReading = false
+    @State private var authErrorMessage: String?
 
     var body: some View {
         let _ = privacy.revision
@@ -97,6 +98,28 @@ struct PrivacySettingsView: View {
             .interfaceSectionSurface()
 
             Section {
+                Toggle(isOn: Binding(
+                    get: { privacy.requireBiometricsForPrivateContent },
+                    set: { next in toggleBiometricLock(next) }
+                )) {
+                    SettingsRowLabel(localized("訪問私密內容需要 Face ID / 密碼"), systemImage: "faceid")
+                }
+                .accessibilityIdentifier("privacy.requireBiometrics")
+
+                Toggle(isOn: $privacy.hideAppPreviewInBackground) {
+                    SettingsRowLabel(localized("切到背景時隱藏頁面預覽"), systemImage: "rectangle.on.rectangle.slash")
+                }
+                .accessibilityIdentifier("privacy.hideBackgroundPreview")
+            } header: {
+                Text(localized("隱私保護"))
+                    .foregroundStyle(DSColor.textSecondary)
+            } footer: {
+                Text(localized("切換應用程式或進入背景時模糊畫面，避免多工預覽露出目前內容。"))
+                    .dsSectionFooter()
+            }
+            .interfaceSectionSurface()
+
+            Section {
                 Button(role: .destructive) {
                     confirmClearSearch = true
                 } label: {
@@ -142,6 +165,42 @@ struct PrivacySettingsView: View {
         .themedAppSurface(for: .settings)
         .navigationTitle(localized("隱私與歷史紀錄"))
         .toolbarTitleDisplayMode(.inline)
+        .alert(localized("驗證未通過"), isPresented: Binding(
+            get: { authErrorMessage != nil },
+            set: { if !$0 { authErrorMessage = nil } }
+        )) {
+            Button(localized("確認"), role: .cancel) { authErrorMessage = nil }
+        } message: {
+            Text(authErrorMessage ?? "")
+        }
+    }
+
+    private func toggleBiometricLock(_ enabled: Bool) {
+        if enabled {
+            guard BiometricPrivacyAuth.shared.canAuthenticate else {
+                authErrorMessage = localized("此裝置尚未設定 Face ID、Touch ID 或解鎖密碼。")
+                return
+            }
+            privacy.requireBiometricsForPrivateContent = true
+            privacy.markPrivateContentUnlocked()
+        } else if privacy.needsUnlockForPrivateContent {
+            Task {
+                let outcome = await BiometricPrivacyAuth.shared.authenticate(
+                    reason: localized("驗證以關閉私密內容鎖定"),
+                    privacyStore: privacy
+                )
+                switch outcome {
+                case .authenticated:
+                    privacy.requireBiometricsForPrivateContent = false
+                case .cancelled:
+                    break
+                case .unavailable(let message), .failed(let message):
+                    authErrorMessage = message
+                }
+            }
+        } else {
+            privacy.requireBiometricsForPrivateContent = false
+        }
     }
 }
 
@@ -176,72 +235,74 @@ private struct PrivateSourcesManageView: View {
 
     var body: some View {
         let key = FilterKey(query: query, rssRevision: rssStore.configurationRevision, privacyRevision: privacy.revision)
-        Group {
-            if isLoading {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if rssRows.isEmpty && bookRows.isEmpty {
-                ContentUnavailableView(localized("目前沒有可設定的來源"), systemImage: "lock.fill")
-            } else {
-                Form {
-                    if !rssRows.isEmpty {
-                        Section {
-                            ForEach(rssRows) { item in
-                                Toggle(isOn: Binding(
-                                    get: { privacy.isRSSSourceDirectlyPrivate(item.id) },
-                                    set: { isPrivate in
-                                        privacy.setRSSSourcePrivate(isPrivate, sourceIDs: [item.id])
-                                        if isPrivate {
-                                            rssStore.pruneDeliveredNotifications(for: [item.id])
-                                        } else {
-                                            RSSNotificationManager.shared.updateBadge(unreadCount: rssStore.totalUnreadCount())
+        PrivateContentLockGate(isLocked: privacy.needsUnlockForPrivateContent) {
+            Group {
+                if isLoading {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if rssRows.isEmpty && bookRows.isEmpty {
+                    ContentUnavailableView(localized("目前沒有可設定的來源"), systemImage: "lock.fill")
+                } else {
+                    Form {
+                        if !rssRows.isEmpty {
+                            Section {
+                                ForEach(rssRows) { item in
+                                    Toggle(isOn: Binding(
+                                        get: { privacy.isRSSSourceDirectlyPrivate(item.id) },
+                                        set: { isPrivate in
+                                            privacy.setRSSSourcePrivate(isPrivate, sourceIDs: [item.id])
+                                            if isPrivate {
+                                                rssStore.pruneDeliveredNotifications(for: [item.id])
+                                            } else {
+                                                RSSNotificationManager.shared.updateBadge(unreadCount: rssStore.totalUnreadCount())
+                                            }
                                         }
-                                    }
-                                )) {
-                                    VStack(alignment: .leading, spacing: DSSpacing.xs) {
-                                        Text(item.name).foregroundStyle(DSColor.textPrimary)
-                                        if let group = item.group, !group.isEmpty {
-                                            Text(group)
-                                                .font(DSFont.caption)
-                                                .foregroundStyle(DSColor.textSecondary)
+                                    )) {
+                                        VStack(alignment: .leading, spacing: DSSpacing.xs) {
+                                            Text(item.name).foregroundStyle(DSColor.textPrimary)
+                                            if let group = item.group, !group.isEmpty {
+                                                Text(group)
+                                                    .font(DSFont.caption)
+                                                    .foregroundStyle(DSColor.textSecondary)
+                                            }
                                         }
                                     }
                                 }
+                            } header: {
+                                Text(localized("訂閱源")).foregroundStyle(DSColor.textSecondary)
                             }
-                        } header: {
-                            Text(localized("訂閱源")).foregroundStyle(DSColor.textSecondary)
+                            .interfaceSectionSurface()
                         }
-                        .interfaceSectionSurface()
-                    }
 
-                    if !bookRows.isEmpty {
-                        Section {
-                            ForEach(bookRows) { item in
-                                Toggle(isOn: Binding(
-                                    get: { privacy.isBookSourceDirectlyPrivate(item.id) },
-                                    set: { privacy.setBookSourcePrivate($0, sourceURLs: [item.id]) }
-                                )) {
-                                    VStack(alignment: .leading, spacing: DSSpacing.xs) {
-                                        Text(item.name).foregroundStyle(DSColor.textPrimary)
-                                        if !item.group.isEmpty {
-                                            Text(item.group)
-                                                .font(DSFont.caption)
-                                                .foregroundStyle(DSColor.textSecondary)
+                        if !bookRows.isEmpty {
+                            Section {
+                                ForEach(bookRows) { item in
+                                    Toggle(isOn: Binding(
+                                        get: { privacy.isBookSourceDirectlyPrivate(item.id) },
+                                        set: { privacy.setBookSourcePrivate($0, sourceURLs: [item.id]) }
+                                    )) {
+                                        VStack(alignment: .leading, spacing: DSSpacing.xs) {
+                                            Text(item.name).foregroundStyle(DSColor.textPrimary)
+                                            if !item.group.isEmpty {
+                                                Text(item.group)
+                                                    .font(DSFont.caption)
+                                                    .foregroundStyle(DSColor.textSecondary)
+                                            }
                                         }
                                     }
                                 }
+                            } header: {
+                                Text(localized("來源配置")).foregroundStyle(DSColor.textSecondary)
+                            } footer: {
+                                if hasMoreBookSources {
+                                    Text(localized("搜尋來源")).dsSectionFooter()
+                                }
                             }
-                        } header: {
-                            Text(localized("來源配置")).foregroundStyle(DSColor.textSecondary)
-                        } footer: {
-                            if hasMoreBookSources {
-                                Text(localized("搜尋來源")).dsSectionFooter()
-                            }
+                            .interfaceSectionSurface()
                         }
-                        .interfaceSectionSurface()
                     }
+                    .softScrollEdges()
                 }
-                .softScrollEdges()
             }
         }
         .themedAppSurface(for: .settings)
@@ -319,53 +380,55 @@ private struct PrivateGroupsManageView: View {
 
     var body: some View {
         let _ = privacy.revision
-        Group {
-            if isLoading {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if rssGroups.isEmpty && bookGroups.isEmpty {
-                ContentUnavailableView(localized("目前沒有可設定的分組"), systemImage: "folder.fill")
-            } else {
-                Form {
-                    if !rssGroups.isEmpty {
-                        Section {
-                            ForEach(rssGroups, id: \.self) { group in
-                                Toggle(group, isOn: Binding(
-                                    get: { privacy.isRSSGroupPrivate(group) },
-                                    set: { isPrivate in
-                                        privacy.setRSSGroupPrivate(isPrivate, groupName: group)
-                                        if isPrivate {
-                                            let ids = rssStore.sources.filter {
-                                                PrivacySettingsStore.canonicalGroupKey($0.sourceGroup) == PrivacySettingsStore.canonicalGroupKey(group)
-                                            }.map(\.id)
-                                            rssStore.pruneDeliveredNotifications(for: ids)
-                                        } else {
-                                            RSSNotificationManager.shared.updateBadge(unreadCount: rssStore.totalUnreadCount())
+        PrivateContentLockGate(isLocked: privacy.needsUnlockForPrivateContent) {
+            Group {
+                if isLoading {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if rssGroups.isEmpty && bookGroups.isEmpty {
+                    ContentUnavailableView(localized("目前沒有可設定的分組"), systemImage: "folder.fill")
+                } else {
+                    Form {
+                        if !rssGroups.isEmpty {
+                            Section {
+                                ForEach(rssGroups, id: \.self) { group in
+                                    Toggle(group, isOn: Binding(
+                                        get: { privacy.isRSSGroupPrivate(group) },
+                                        set: { isPrivate in
+                                            privacy.setRSSGroupPrivate(isPrivate, groupName: group)
+                                            if isPrivate {
+                                                let ids = rssStore.sources.filter {
+                                                    PrivacySettingsStore.canonicalGroupKey($0.sourceGroup) == PrivacySettingsStore.canonicalGroupKey(group)
+                                                }.map(\.id)
+                                                rssStore.pruneDeliveredNotifications(for: ids)
+                                            } else {
+                                                RSSNotificationManager.shared.updateBadge(unreadCount: rssStore.totalUnreadCount())
+                                            }
                                         }
-                                    }
-                                ))
+                                    ))
+                                }
+                            } header: {
+                                Text(localized("訂閱源")).foregroundStyle(DSColor.textSecondary)
                             }
-                        } header: {
-                            Text(localized("訂閱源")).foregroundStyle(DSColor.textSecondary)
+                            .interfaceSectionSurface()
                         }
-                        .interfaceSectionSurface()
-                    }
 
-                    if !bookGroups.isEmpty {
-                        Section {
-                            ForEach(bookGroups, id: \.self) { group in
-                                Toggle(group, isOn: Binding(
-                                    get: { privacy.isBookSourceGroupPrivate(group) },
-                                    set: { privacy.setBookSourceGroupPrivate($0, groupName: group) }
-                                ))
+                        if !bookGroups.isEmpty {
+                            Section {
+                                ForEach(bookGroups, id: \.self) { group in
+                                    Toggle(group, isOn: Binding(
+                                        get: { privacy.isBookSourceGroupPrivate(group) },
+                                        set: { privacy.setBookSourceGroupPrivate($0, groupName: group) }
+                                    ))
+                                }
+                            } header: {
+                                Text(localized("來源配置")).foregroundStyle(DSColor.textSecondary)
                             }
-                        } header: {
-                            Text(localized("來源配置")).foregroundStyle(DSColor.textSecondary)
+                            .interfaceSectionSurface()
                         }
-                        .interfaceSectionSurface()
                     }
+                    .softScrollEdges()
                 }
-                .softScrollEdges()
             }
         }
         .themedAppSurface(for: .settings)
@@ -420,38 +483,40 @@ private struct HiddenWorksManageView: View {
     var body: some View {
         let _ = privacy.revision
         let works = privacy.settings.hiddenWorks
-        Group {
-            if works.isEmpty {
-                ContentUnavailableView(localized("目前沒有已隱藏的作品"), systemImage: "eye.slash")
-            } else {
-                List {
-                    ForEach(works) { work in
-                        VStack(alignment: .leading, spacing: DSSpacing.xs) {
-                            Text(work.title)
-                                .font(DSFont.body)
-                                .foregroundStyle(DSColor.textPrimary)
-                            if !work.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Text(work.author)
-                                    .font(DSFont.caption)
-                                    .foregroundStyle(DSColor.textSecondary)
+        PrivateContentLockGate(isLocked: privacy.needsUnlockForPrivateContent) {
+            Group {
+                if works.isEmpty {
+                    ContentUnavailableView(localized("目前沒有已隱藏的作品"), systemImage: "eye.slash")
+                } else {
+                    List {
+                        ForEach(works) { work in
+                            VStack(alignment: .leading, spacing: DSSpacing.xs) {
+                                Text(work.title)
+                                    .font(DSFont.body)
+                                    .foregroundStyle(DSColor.textPrimary)
+                                if !work.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Text(work.author)
+                                        .font(DSFont.caption)
+                                        .foregroundStyle(DSColor.textSecondary)
+                                }
                             }
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(localized("取消隱藏")) {
-                                privacy.unhideWork(key: work.key)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(localized("取消隱藏")) {
+                                    privacy.unhideWork(key: work.key)
+                                }
+                                .tint(DSColor.accent)
                             }
-                            .tint(DSColor.accent)
-                        }
-                        .contextMenu {
-                            Button {
-                                privacy.unhideWork(key: work.key)
-                            } label: {
-                                Label(localized("取消隱藏"), systemImage: "eye")
+                            .contextMenu {
+                                Button {
+                                    privacy.unhideWork(key: work.key)
+                                } label: {
+                                    Label(localized("取消隱藏"), systemImage: "eye")
+                                }
                             }
                         }
                     }
+                    .softScrollEdges()
                 }
-                .softScrollEdges()
             }
         }
         .themedAppSurface(for: .settings)
@@ -468,31 +533,33 @@ private struct HiddenSearchQueriesManageView: View {
     var body: some View {
         let _ = privacy.revision
         let queries = privacy.settings.hiddenSearchQueries
-        Group {
-            if queries.isEmpty {
-                ContentUnavailableView(localized("目前沒有已隱藏的搜尋詞"), systemImage: "magnifyingglass.circle")
-            } else {
-                List {
-                    ForEach(queries, id: \.self) { term in
-                        Text(term)
-                            .font(DSFont.body)
-                            .foregroundStyle(DSColor.textPrimary)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                Button(localized("取消隱藏")) {
-                                    privacy.unhideSearchQuery(term)
+        PrivateContentLockGate(isLocked: privacy.needsUnlockForPrivateContent) {
+            Group {
+                if queries.isEmpty {
+                    ContentUnavailableView(localized("目前沒有已隱藏的搜尋詞"), systemImage: "magnifyingglass.circle")
+                } else {
+                    List {
+                        ForEach(queries, id: \.self) { term in
+                            Text(term)
+                                .font(DSFont.body)
+                                .foregroundStyle(DSColor.textPrimary)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button(localized("取消隱藏")) {
+                                        privacy.unhideSearchQuery(term)
+                                    }
+                                    .tint(DSColor.accent)
                                 }
-                                .tint(DSColor.accent)
-                            }
-                            .contextMenu {
-                                Button {
-                                    privacy.unhideSearchQuery(term)
-                                } label: {
-                                    Label(localized("取消隱藏"), systemImage: "eye")
+                                .contextMenu {
+                                    Button {
+                                        privacy.unhideSearchQuery(term)
+                                    } label: {
+                                        Label(localized("取消隱藏"), systemImage: "eye")
+                                    }
                                 }
-                            }
+                        }
                     }
+                    .softScrollEdges()
                 }
-                .softScrollEdges()
             }
         }
         .themedAppSurface(for: .settings)

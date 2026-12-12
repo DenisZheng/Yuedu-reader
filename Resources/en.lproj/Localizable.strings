@@ -4879,3 +4879,14 @@
 "訂閱源" = "RSS Feeds";
 "目前沒有可設定的來源" = "No Configurable Sources";
 "目前沒有可設定的分組" = "No Configurable Groups";
+"隱私保護" = "Privacy Protection";
+"訪問私密內容需要 Face ID / 密碼" = "Require Face ID / Passcode for Private Content";
+"切到背景時隱藏頁面預覽" = "Hide App Preview in Background";
+"切換應用程式或進入背景時模糊畫面，避免多工預覽露出目前內容。" = "Blurs the screen when switching apps or entering the background to keep the current page private.";
+"驗證身份以存取私密內容" = "Verify your identity to access private content";
+"私密內容已鎖定" = "Private Content Locked";
+"需要驗證身份以檢視此私密內容" = "Authentication is required to view this private content.";
+"驗證以解鎖" = "Unlock";
+"驗證未通過" = "Authentication Failed";
+"此裝置尚未設定 Face ID、Touch ID 或解鎖密碼。" = "Face ID, Touch ID, or a device passcode is not set up on this device.";
+"驗證以關閉私密內容鎖定" = "Verify your identity to turn off private content lock";

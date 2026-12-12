@@ -39,35 +39,44 @@ struct RSSArticleReaderView: View {
         return store.source(id: article.sourceId)
     }
 
+    private var isPrivateLocked: Bool {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
+        guard let source else { return false }
+        return privacy.isRSSSourcePrivate(source) && privacy.needsUnlockForPrivateContent
+    }
+
     var body: some View {
         Group {
             if let article {
-                Group {
-                    if let source, article.contentType == .image || article.contentType == .video {
-                        RSSTypedArticleView(article: article, source: source, owner: store)
-                    } else if let target = ruleTarget(for: article), let source {
-                        RSSSourcePageWebView(source: source, target: target, error: $rulePageError, loading: $originalPageLoading, owner: store,
-                                             findRequestID: $findRequestID, restoreScrollY: article.readerScrollY,
-                                             onScrollYChange: { store.updateReaderScrollY(articleId: article.id, scrollY: $0) }, article: article,
-                                             onAction: { try webActions.receive($0, source: source, owner: store) },
-                                             isActive: isReaderVisible && selectedURL == nil && pendingShare == nil)
-                            .id(rulePageReloadID)
-                            .overlay(alignment: .top) {
-                                if originalPageLoading { ProgressView().padding(DSSpacing.md) }
-                                if let message = rulePageError ?? fullTextError {
-                                    Text(message).font(DSFont.footnote).padding(DSSpacing.md).background(DSColor.surface)
+                PrivateContentLockGate(isLocked: isPrivateLocked) {
+                    Group {
+                        if let source, article.contentType == .image || article.contentType == .video {
+                            RSSTypedArticleView(article: article, source: source, owner: store)
+                        } else if let target = ruleTarget(for: article), let source {
+                            RSSSourcePageWebView(source: source, target: target, error: $rulePageError, loading: $originalPageLoading, owner: store,
+                                                 findRequestID: $findRequestID, restoreScrollY: article.readerScrollY,
+                                                 onScrollYChange: { store.updateReaderScrollY(articleId: article.id, scrollY: $0) }, article: article,
+                                                 onAction: { try webActions.receive($0, source: source, owner: store) },
+                                                 isActive: isReaderVisible && selectedURL == nil && pendingShare == nil)
+                                .id(rulePageReloadID)
+                                .overlay(alignment: .top) {
+                                    if originalPageLoading { ProgressView().padding(DSSpacing.md) }
+                                    if let message = rulePageError ?? fullTextError {
+                                        Text(message).font(DSFont.footnote).padding(DSSpacing.md).background(DSColor.surface)
+                                    }
                                 }
-                            }
-                    } else {
-                        RSSArticleWebReaderView(
-                            document: document(for: article),
-                            restoreScrollY: article.readerScrollY,
-                            findRequestID: $findRequestID,
-                            onScrollYChange: { scrollY in
-                                store.updateReaderScrollY(articleId: article.id, scrollY: scrollY)
-                            },
-                            onOpenLink: { route in open(route) }
-                        )
+                        } else {
+                            RSSArticleWebReaderView(
+                                document: document(for: article),
+                                restoreScrollY: article.readerScrollY,
+                                findRequestID: $findRequestID,
+                                onScrollYChange: { scrollY in
+                                    store.updateReaderScrollY(articleId: article.id, scrollY: scrollY)
+                                },
+                                onOpenLink: { route in open(route) }
+                            )
+                        }
                     }
                 }
                 .ignoresSafeArea(.container, edges: .bottom)

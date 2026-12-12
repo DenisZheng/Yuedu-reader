@@ -11,6 +11,8 @@
 
 "NSPhotoLibraryAddUsageDescription" = "本の表紙と共有用の読書画像を写真ライブラリに保存するために使用します。";
 
+"NSFaceIDUsageDescription" = "プライベートソースや非表示コンテンツへアクセスする際の本人確認に使用します。";
+
 /* Document and file-type names from Info.plist, keyed by the English value as
    Apple's own apps do: the CFBundleTypeName of CFBundleDocumentTypes, then the
    UTTypeDescription of each UTImportedTypeDeclarations entry. Shown as the
