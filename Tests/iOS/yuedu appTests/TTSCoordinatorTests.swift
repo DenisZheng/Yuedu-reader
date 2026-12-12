@@ -1,6 +1,9 @@
 import Testing
+import AVFoundation
 import CoreGraphics
 import Foundation
+import MediaPlayer
+import YueduCoreText
 @testable import yuedu_app
 
 struct TTSCoordinatorTests {
@@ -24,6 +27,227 @@ struct TTSCoordinatorTests {
                 isPendingPlayback: false
             )
         )
+    }
+
+    // MARK: - Audio interruptions
+
+    // iOS deactivates the session for a call, Siri or another app. Starting the audio engine
+    // again without activating it crashed in the background: `AVAudioPlayerNode.play()` raised
+    // "player did not see an IO cycle" (Crashlytics 36e8b03ce030bc0d76e455b60a7ed924).
+
+    @Test @MainActor func interruptionThatEndsWithResumeActivatesTheSessionAgain() async {
+        let session = RecordingNarrationAudioSession()
+        let coordinator = TTSCoordinator(audioSession: session)
+        let previousUseSystemVoice = GlobalSettings.shared.ttsUseSystemVoice
+        GlobalSettings.shared.ttsUseSystemVoice = true
+        defer {
+            coordinator.stop()
+            GlobalSettings.shared.ttsUseSystemVoice = previousUseSystemVoice
+        }
+
+        coordinator.speak(text: interruptionTestNarration)
+        #expect(coordinator.isPlaying)
+        #expect(session.activationAttempts == 1)
+
+        await postAudioInterruption(.began)
+        #expect(!coordinator.isPlaying)
+        await postAudioInterruption(.ended, options: .shouldResume)
+
+        #expect(session.activationAttempts == 2)
+        #expect(coordinator.isPlaying)
+    }
+
+    /// The listener taps play after an interruption iOS did not hand back, or after one that
+    /// came while they had paused.
+    @Test(arguments: [false, true]) @MainActor
+    func playAfterAnInterruptionActivatesTheSessionAgain(pausedBeforeInterruption: Bool) async {
+        let session = RecordingNarrationAudioSession()
+        let coordinator = TTSCoordinator(audioSession: session)
+        let previousUseSystemVoice = GlobalSettings.shared.ttsUseSystemVoice
+        GlobalSettings.shared.ttsUseSystemVoice = true
+        defer {
+            coordinator.stop()
+            GlobalSettings.shared.ttsUseSystemVoice = previousUseSystemVoice
+        }
+
+        coordinator.speak(text: interruptionTestNarration)
+        #expect(coordinator.isPlaying)
+        if pausedBeforeInterruption {
+            coordinator.pause()
+        }
+        await postAudioInterruption(.began)
+        await postAudioInterruption(.ended, options: [])
+        #expect(!coordinator.isPlaying)
+        #expect(session.activationAttempts == 1)
+
+        coordinator.resume()
+
+        #expect(session.activationAttempts == 2)
+        #expect(coordinator.isPlaying)
+    }
+
+    /// A skip starts the next segment even from a paused narration.
+    @Test @MainActor func skipAfterAnInterruptionActivatesTheSessionAgain() async {
+        let session = RecordingNarrationAudioSession()
+        let coordinator = TTSCoordinator(audioSession: session)
+        let previousUseSystemVoice = GlobalSettings.shared.ttsUseSystemVoice
+        GlobalSettings.shared.ttsUseSystemVoice = true
+        defer {
+            coordinator.stop()
+            GlobalSettings.shared.ttsUseSystemVoice = previousUseSystemVoice
+        }
+
+        coordinator.speak(text: interruptionTestNarration)
+        #expect(coordinator.isPlaying)
+        await postAudioInterruption(.began)
+        await postAudioInterruption(.ended, options: [])
+        #expect(session.activationAttempts == 1)
+
+        coordinator.skipForward()
+
+        #expect(session.activationAttempts == 2)
+        #expect(coordinator.isPlaying)
+    }
+
+    /// iOS can refuse the session when the interruption ends. The narration stays paused and
+    /// the next play tries again, instead of being treated as gone.
+    @Test @MainActor func refusedActivationAfterAnInterruptionIsRetriedOnPlay() async {
+        let session = RecordingNarrationAudioSession()
+        let coordinator = TTSCoordinator(audioSession: session)
+        let previousUseSystemVoice = GlobalSettings.shared.ttsUseSystemVoice
+        GlobalSettings.shared.ttsUseSystemVoice = true
+        defer {
+            coordinator.stop()
+            GlobalSettings.shared.ttsUseSystemVoice = previousUseSystemVoice
+        }
+
+        coordinator.speak(text: interruptionTestNarration)
+        #expect(coordinator.isPlaying)
+        await postAudioInterruption(.began)
+        session.refusesActivation = true
+        await postAudioInterruption(.ended, options: .shouldResume)
+        #expect(session.activationAttempts == 2)
+        #expect(!coordinator.isPlaying)
+
+        session.refusesActivation = false
+        coordinator.resume()
+
+        #expect(session.activationAttempts == 3)
+        #expect(coordinator.isPlaying)
+    }
+
+    /// 下一章 in the narration panel starts the reader's chapter directly; the lock screen's ⏭
+    /// reaches the same start through `onNextTrackRequested`.
+    enum ChapterSwitchRoute: CaseIterable, Sendable { case panel, lockScreen }
+
+    /// A call interrupted narration and iOS still refuses the session when 下一章 is pressed.
+    /// Nothing of the next chapter is committed and the engine is not switched, so the play
+    /// after the call goes on with the chapter the screen and its highlight still follow.
+    @Test(arguments: ChapterSwitchRoute.allCases) @MainActor
+    func chapterSwitchTheSessionRefusesKeepsTheChapterBeingRead(route: ChapterSwitchRoute) async {
+        let session = RecordingNarrationAudioSession()
+        let voice = ScriptedNarrationEngine()
+        let chapterAudio = ScriptedNarrationEngine()
+        let coordinator = TTSCoordinator(audioSession: session, httpEngine: chapterAudio, systemEngine: voice)
+        let previousUseSystemVoice = GlobalSettings.shared.ttsUseSystemVoice
+        GlobalSettings.shared.ttsUseSystemVoice = true
+        defer {
+            coordinator.clearReaderCallbacks()
+            coordinator.stop()
+            GlobalSettings.shared.ttsUseSystemVoice = previousUseSystemVoice
+        }
+
+        coordinator.speak(text: interruptionTestNarration, commit: { coordinator.narrationChapterIndex = 0 })
+        await postAudioInterruption(.began)
+        session.refusesActivation = true
+
+        // A chapter-audio link: the other engine would read it.
+        let startNextChapter = {
+            _ = coordinator.speak(text: nextChapterAudioLink, commit: { coordinator.narrationChapterIndex = 1 })
+        }
+        switch route {
+        case .panel:
+            startNextChapter()
+        case .lockScreen:
+            coordinator.onNextTrackRequested = {
+                startNextChapter()
+                return true
+            }
+            coordinator.skipForward()
+        }
+        #expect(coordinator.narrationChapterIndex == 0)
+        #expect(chapterAudio.spokenTexts.isEmpty)
+
+        await postAudioInterruption(.ended, options: [])
+        session.refusesActivation = false
+        coordinator.resume()
+
+        #expect(voice.resumeCount == 1)
+        #expect(coordinator.isPlaying)
+        #expect(coordinator.narrationChapterIndex == 0)
+    }
+
+    /// The reader sets the chapter's cast in its commit, and the engine splits the chapter by
+    /// voice the moment it is handed it: the commit comes first.
+    @Test @MainActor func chapterSwitchCommitsBeforeTheEngineIsHandedTheChapter() async {
+        let session = RecordingNarrationAudioSession()
+        let voice = ScriptedNarrationEngine()
+        let chapterAudio = ScriptedNarrationEngine()
+        let coordinator = TTSCoordinator(audioSession: session, httpEngine: chapterAudio, systemEngine: voice)
+        let previousUseSystemVoice = GlobalSettings.shared.ttsUseSystemVoice
+        GlobalSettings.shared.ttsUseSystemVoice = true
+        defer {
+            coordinator.stop()
+            GlobalSettings.shared.ttsUseSystemVoice = previousUseSystemVoice
+        }
+
+        coordinator.speak(text: interruptionTestNarration, commit: { coordinator.narrationChapterIndex = 0 })
+        await postAudioInterruption(.began)
+        await postAudioInterruption(.ended, options: [])
+
+        coordinator.speak(text: nextChapterAudioLink, commit: {
+            coordinator.narrationChapterIndex = 1
+            coordinator.roleVoices = ["旁白": "narrator-voice"]
+        })
+
+        #expect(session.activationAttempts == 2)
+        #expect(coordinator.narrationChapterIndex == 1)
+        #expect(chapterAudio.spokenTexts == [nextChapterAudioLink])
+        #expect(chapterAudio.roleVoicesWhenSpoken == [["旁白": "narrator-voice"]])
+        #expect(coordinator.isPlaying)
+    }
+
+    // MARK: - Lock-screen progress
+
+    /// A resume whose player will not start leaves narration paused for the next play
+    /// (`HTTPTTSEngine.resume`). The lock screen's clock starts with the resume that plays:
+    /// a retry a minute later does not count that minute as listened.
+    @Test @MainActor func lockScreenClockStartsWithTheResumeThatPlays() throws {
+        let session = RecordingNarrationAudioSession()
+        let voice = ScriptedNarrationEngine()
+        let clock = TestClock()
+        let coordinator = TTSCoordinator(audioSession: session, systemEngine: voice, now: { clock.now })
+        let previousUseSystemVoice = GlobalSettings.shared.ttsUseSystemVoice
+        GlobalSettings.shared.ttsUseSystemVoice = true
+        defer {
+            coordinator.stop()
+            GlobalSettings.shared.ttsUseSystemVoice = previousUseSystemVoice
+        }
+
+        coordinator.speak(text: interruptionTestNarration)
+        coordinator.pause()
+        let elapsedAtPause = try #require(lockScreenElapsed())
+
+        voice.failsNextResume = true
+        coordinator.resume()
+        #expect(!coordinator.isPlaying)
+        #expect(coordinator.errorMessage != nil)
+
+        clock.now += 60
+        coordinator.resume()
+
+        #expect(coordinator.isPlaying)
+        #expect(lockScreenElapsed() == elapsedAtPause)
     }
 
     // MARK: - CustomHTTPProvider.buildURL
@@ -224,6 +448,129 @@ struct TTSCoordinatorTests {
         let fastMessages = try #require(fast["messages"] as? [[String: String]])
         #expect(fastMessages.last?["content"] == "<style>语速很快 开心</style>你好")
     }
+}
+
+/// Records what the coordinator asks of the audio session; the real session is never touched.
+@MainActor
+private final class RecordingNarrationAudioSession: TTSNarrationAudioSession {
+    struct Refused: Error {}
+
+    private(set) var activationAttempts = 0
+    var refusesActivation = false
+
+    func activate() throws {
+        activationAttempts += 1
+        if refusesActivation { throw Refused() }
+    }
+
+    func deactivateNotifyingOthers() {}
+}
+
+/// Plain English so the system voice for the test host's language reads it, and long enough
+/// that it is still being read when the test ends.
+private let interruptionTestNarration = Array(
+    repeating: "The rain kept falling on the old harbour while the lamps came on one by one.",
+    count: 40
+).joined(separator: "\n")
+
+/// Posts an interruption the way iOS does, then waits until the coordinator has handled it:
+/// it receives session notifications on the main queue, so a block queued after the post
+/// runs after its handler.
+@MainActor
+private func postAudioInterruption(
+    _ type: AVAudioSession.InterruptionType,
+    options: AVAudioSession.InterruptionOptions? = nil
+) async {
+    var userInfo: [AnyHashable: Any] = [AVAudioSessionInterruptionTypeKey: type.rawValue]
+    if let options { userInfo[AVAudioSessionInterruptionOptionKey] = options.rawValue }
+    NotificationCenter.default.post(
+        name: AVAudioSession.interruptionNotification,
+        object: AVAudioSession.sharedInstance(),
+        userInfo: userInfo
+    )
+    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        DispatchQueue.main.async { done.resume() }
+    }
+}
+
+/// A chapter whose content is an audio link, which `TTSPlaybackRouting` gives the HTTP engine.
+private let nextChapterAudioLink = "https://audio.example.com/book/002.mp3"
+
+/// Stands in for an engine: records what it is handed, and can fail a resume the way
+/// `HTTPTTSEngine` does when its loaded player will not start (paused, `playbackFailed`).
+@MainActor
+private final class ScriptedNarrationEngine: TTSPlayable {
+    private(set) var isPlaying = false
+    private var isPaused = false
+    private(set) var spokenTexts: [String] = []
+    private(set) var roleVoicesWhenSpoken: [[String: String]] = []
+    private(set) var resumeCount = 0
+    var failsNextResume = false
+
+    var onPageFinished: (() -> TTSNextUnitOutcome)?
+    var isWaitingForNextUnit: Bool { false }
+    var onStop: (() -> Void)?
+    var onError: ((Error) -> Void)?
+    var onPlaybackStarted: ((TimeInterval) -> Void)?
+    var onSegmentChanged: ((TTSActiveSegment) -> Void)?
+    var roleVoices: [String: String] = [:]
+    var roleAliases: [String: String] = [:]
+
+    func speak(
+        text: String,
+        title: String,
+        rate: Float,
+        pronunciationHints: [TTSPronunciationHint],
+        speakerAttributions: [TTSSpeakerAnnotator.Attribution]?
+    ) {
+        spokenTexts.append(text)
+        roleVoicesWhenSpoken.append(roleVoices)
+        isPlaying = true
+        isPaused = false
+    }
+
+    func pause() {
+        guard isPlaying else { return }
+        isPlaying = false
+        isPaused = true
+    }
+
+    func resume() {
+        guard !isPlaying, isPaused else { return }
+        resumeCount += 1
+        if failsNextResume {
+            failsNextResume = false
+            onError?(TTSPlaybackError.playbackFailed(index: 0))
+            return
+        }
+        isPaused = false
+        isPlaying = true
+    }
+
+    func stop() {
+        isPlaying = false
+        isPaused = false
+        onStop?()
+    }
+
+    func supplyPendingUnit(_ unit: TTSNarrationUnit) {}
+    func updateRate(_ rate: Float) {}
+    func configureAudioSessionOwnership(_ enabled: Bool) {}
+    func recoverAfterAudioSessionReset() {}
+    func skipForward() {}
+    func skipBackward() {}
+    func seekToSegment(_ index: Int) {}
+}
+
+@MainActor
+private final class TestClock {
+    var now = Date(timeIntervalSinceReferenceDate: 0)
+}
+
+/// What the lock screen is told has been played.
+@MainActor
+private func lockScreenElapsed() -> TimeInterval? {
+    MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? TimeInterval
 }
 
 private final class MimoTTSTestURLProtocol: URLProtocol {

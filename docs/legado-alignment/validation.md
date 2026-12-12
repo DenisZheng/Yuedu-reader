@@ -2342,3 +2342,36 @@ bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVers
 - 首轮单测另含 `CoreTextScrollTests/horizontalRTLJumpToNextChapterLandsOnItsFirstColumn()`。界面测试 `Executed 3 tests, with 0 failures`，横排翻页、滚动及直排均点击空白处并检查正文中的章节标记。翻页和滚动还返回首章、退出重进、再打开第 40 章；各自整段流程第 40 章仅请求一次。
 - 收紧预取后复验：`Test run with 13 tests in 3 suites passed`；单独指定 `ReaderOnlineChapterJumpUITests/testScrollJumpToUncachedChapter`，`Executed 1 test, with 0 failures`。两次均为 `** TEST SUCCEEDED **`。界面测试含应用正常预取，本机服务收到第 1 至 3、38 至 42 章各一次，均为 HTTP 200。
 - 日志在本地 `.git/chapter-jump.HVvLO3/`。未验真机或用户原书源。回退只涉及 `ReaderTOCViews.swift`、`CoreTextCollectionScrollViewController.swift`、`CoreTextScrollEngine.swift` 及两份文本测试，不需要修改书库或缓存。
+
+## 上游第 1–2 批精选修复合入（2026-12-12）
+
+对照上游 `CHANG-JUI-LIN/Yuedu-reader` `8ed900e8..738afbd5`（MPL-2.0），基于 Fork `2e20413c` 按精选补丁合入 7 项修复，不整包合并，不引入账号、付费、iCloud、权限、版本号或依赖变更：
+
+1. `36439ed8`：浏览器 `WKWebView` 改为首次打开页面时创建，不再在 App 启动主线程初始化。
+2. `4c7e251a`：仿真翻页重叠手势改用计数门控并保留前一次重叠翻页的占位邻页记录（适配 Fork 的 `recordHeldPlaceholders(in:)`），防止连续翻页时错写页码。
+3. `43be0e99`：Edge TTS 瞬态传输故障（含 TLS `-1200`）接入 2 次重试；重试日志只记 `URLError` 错误码，避免输出原始 URL query。
+4. `22def3fe`：`HostedCollectionList` 维持列表视图高度并用底部 inset 贴合可见区，避免搜索栏显隐时跳动。
+5. `080eb595`（章节错误子集）：书源正文规则抛错且正文为空时把源错误原因传到阅读失败页，并显示「來源配置登入」与点背景唤出工具栏。当前 Fork 未使用上游的 iOS 26 `showsMore` 覆盖层，因此未引入 `ReaderModernBottomControlBar.swift` 对应改动。
+6. `37ea7a4c` + `c2805049`：TTS 音频会话被中断后恢复播放或切段前重新激活；切章激活被系统拒绝时不再提前提交下一章状态（适配 Fork 当前 `ReaderView+SourceChange.swift` 签名）。
+7. `86aa3135`：`CoreTextPageEngine.awaitFirstLayout` 改用 continuation 等待，不再 16ms 轮询；`EPUBMediaPlayerView` 复用 `VideoStillExtractor` 的 `PlayerItemReadiness` 监听 KVO 状态，替代 250ms 轮询。未引入上游的 `scripts/check_conventions_baseline.json`。
+8. 核实 `4e4f5b50`（FB-301 毛玻璃 plain 列表裁剪）依赖上游 `glassVerticalBleed` 行溢出实现，当前 Fork 无此实现，因此跳过。
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  -only-testing:'yuedu appTests/BrowserStateTests' \
+  -only-testing:'yuedu appTests/ReaderStackWriteGateTests' \
+  -only-testing:'yuedu appTests/ReaderRenderRefreshTests' \
+  -only-testing:'yuedu appTests/EdgeTTSTests' \
+  -only-testing:'yuedu appTests/HostedCollectionListTests' \
+  -only-testing:'yuedu appTests/ModernParserBridgeChapterCompatibilityTests' \
+  -only-testing:'yuedu appTests/TTSCoordinatorTests' \
+  -only-testing:'yuedu appTests/TTSChunkAudioPlayerTests' \
+  -only-testing:'yuedu appTests/VideoEpisodeStillTests' \
+  -only-testing:'yuedu appTests/ReaderPlaceholderNeighbourTurnTests'
+```
+
+- Xcode 27.2，iPhone 18 Pro Max 模拟器（iOS 27.2）：`Test run with 119 tests in 10 suites passed after 14.677 seconds`，`** TEST SUCCEEDED **`，0 失败、0 跳过。
+- `ruby scripts/check_localizations.rb` 通过（`Resources/*.lproj/Localizable.strings` 5 文件 4415 键）；`git diff --check` 通过。
+- 日志位于本地 `.git/upstream-batch-20261212/`。未验证真机、iOS 17 运行时或真实音频来电打断。回退只需还原相对 `2e20413c` 的本次工作区文件，不涉及书库或持久格式迁移。

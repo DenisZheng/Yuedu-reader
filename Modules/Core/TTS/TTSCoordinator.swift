@@ -606,8 +606,8 @@ final class TTSCoordinator: ObservableObject {
         onPreviousTrackRequested = nil
     }
     // MARK: - Engine
-    private let httpEngine = HTTPTTSEngine()
-    private let systemEngine = SystemTTSEngine()
+    private let httpEngine: TTSPlayable
+    private let systemEngine: TTSPlayable
     /// Engine bound for the current playback session; resolved at `speak` time so toggling the
     /// system-voice setting never redirects pause/stop to the wrong engine mid-session.
     private lazy var activeEngine: TTSPlayable = httpEngine
@@ -648,6 +648,12 @@ final class TTSCoordinator: ObservableObject {
 
     private var sleepTimer: Timer?
     private var audioSessionActive = false
+    /// This coordinator still holds its playback session, but iOS deactivated the audio
+    /// session for an interruption (a call, Siri, another app). The next activation calls
+    /// `setActive(true)` again: starting the audio engine against the inactive session crashed
+    /// in `AVAudioPlayerNode.play()` (Crashlytics 36e8b03c, "player did not see an IO cycle").
+    /// `audioSessionActive` stays true, so a paused session can still be resumed.
+    private var audioSessionInterrupted = false
     private var nowPlayingBookTitle = ""
     private var nowPlayingAuthor = ""
     private var nowPlayingChapterTitle = ""
@@ -689,7 +695,21 @@ final class TTSCoordinator: ObservableObject {
         return max(minSpeechRate, min(stored, maxSpeechRate))
     }
 
-    init() {
+    private let audioSession: TTSNarrationAudioSession
+    /// The lock screen's elapsed time is counted against this, so a test can let time pass.
+    private let now: @MainActor () -> Date
+
+    /// The engines and the clock are given only by tests; the app uses the real ones.
+    init(
+        audioSession: TTSNarrationAudioSession = SharedTTSNarrationAudioSession(),
+        httpEngine: TTSPlayable? = nil,
+        systemEngine: TTSPlayable? = nil,
+        now: @escaping @MainActor () -> Date = { Date() }
+    ) {
+        self.audioSession = audioSession
+        self.httpEngine = httpEngine ?? HTTPTTSEngine()
+        self.systemEngine = systemEngine ?? SystemTTSEngine()
+        self.now = now
         if UserDefaults.standard.object(forKey: Self.speechRateDefaultsKey) != nil {
             let stored = UserDefaults.standard.float(forKey: Self.speechRateDefaultsKey)
             speechRate = max(Self.minSpeechRate, min(stored, Self.maxSpeechRate))
@@ -701,6 +721,15 @@ final class TTSCoordinator: ObservableObject {
 
     // MARK: - External Controls
 
+    /// Narrates `text` in place of whatever was narrated before.
+    ///
+    /// - Parameter commit: what the new narration means to the caller (the reader's chapter,
+    ///   its place and cast), run once the audio session is active and before the engine is
+    ///   handed `text`. iOS can refuse the session after an interruption: then `commit` does
+    ///   not run and the engine is not switched, so the narration already loaded stays, paused,
+    ///   and the caller's state keeps describing what the next play continues.
+    /// - Returns: whether `commit` ran.
+    @discardableResult
     func speak(
         text: String,
         title: String = "",
@@ -708,19 +737,22 @@ final class TTSCoordinator: ObservableObject {
         author: String = "",
         artwork: UIImage? = nil,
         pronunciationHints: [TTSPronunciationHint] = [],
-        speakerAttributions: [TTSSpeakerAnnotator.Attribution]? = nil
-    ) {
+        speakerAttributions: [TTSSpeakerAnnotator.Attribution]? = nil,
+        commit: () -> Void = {}
+    ) -> Bool {
         guard !text.isEmpty else {
             ttsLog("[TTS][Coordinator] speak ignored empty text")
-            return
+            return false
         }
         errorMessage = nil
-        activeEngine = resolveEngine(for: text)
-        ttsLog("[TTS][Coordinator] speak requested engine=\(currentEngine === systemEngine ? "system" : "http") textCount=\(text.count) title=\(title) rate=\(speechRate)")
+        let engine = resolveEngine(for: text)
+        ttsLog("[TTS][Coordinator] speak requested engine=\(engine === systemEngine ? "system" : "http") textCount=\(text.count) title=\(title) rate=\(speechRate)")
         guard activateAudioSession() else {
-            ttsLog("[TTS][Coordinator] speak aborted audio session activation failed")
-            return
+            ttsLog("[TTS][Coordinator] speak aborted audio session activation failed; current narration kept")
+            return false
         }
+        commit()
+        activeEngine = engine
         ttsLog("[TTS][Coordinator] configure engine audio session ownership")
         currentEngine.configureAudioSessionOwnership(true)
         configureNowPlayingMetadata(
@@ -746,7 +778,7 @@ final class TTSCoordinator: ObservableObject {
         guard currentEngine.isPlaying else {
             ttsLog("[TTS][Coordinator] engine not playing after speak; stopping")
             stop()
-            return
+            return true
         }
         isPlaying = true
         playbackState = .playing
@@ -754,6 +786,7 @@ final class TTSCoordinator: ObservableObject {
         updateNowPlaying()
         publishFloatingPlayerState()
         if sleepMinutes > 0 { startSleepTimer() }
+        return true
     }
 
     func pause() {
@@ -786,8 +819,11 @@ final class TTSCoordinator: ObservableObject {
         isPlaying = currentEngine.isPlaying
         playbackState = isPlaying ? .playing : .paused
         updateScreenAwakePreference()
-        if nowPlayingStartedAt == nil {
-            nowPlayingStartedAt = Date()
+        // Only a resume that plays starts the lock screen's clock. A refused one (the HTTP
+        // engine's player would not start) leaves it stopped: the engine resumes a later retry
+        // without `onPlaybackStarted`, and a clock started here would count the wait as played.
+        if isPlaying, nowPlayingStartedAt == nil {
+            nowPlayingStartedAt = now()
         }
         updateNowPlaying()
         publishFloatingPlayerState()
@@ -838,6 +874,7 @@ final class TTSCoordinator: ObservableObject {
             publishFloatingPlayerState()
             return
         }
+        guard reactivateInterruptedAudioSession() else { return }
         currentEngine.skipForward()
         isPlaying = currentEngine.isPlaying
         playbackState = isPlaying ? .playing : .paused
@@ -855,6 +892,7 @@ final class TTSCoordinator: ObservableObject {
             publishFloatingPlayerState()
             return
         }
+        guard reactivateInterruptedAudioSession() else { return }
         currentEngine.skipBackward()
         isPlaying = currentEngine.isPlaying
         playbackState = isPlaying ? .playing : .paused
@@ -1103,7 +1141,7 @@ final class TTSCoordinator: ObservableObject {
 
     @discardableResult
     private func activateAudioSession() -> Bool {
-        guard !audioSessionActive else {
+        guard !audioSessionActive || audioSessionInterrupted else {
             ttsLog("[TTS][Coordinator] audio session already active")
             claimSystemMediaSession()
             setupRemoteCommands()
@@ -1114,25 +1152,27 @@ final class TTSCoordinator: ObservableObject {
         claimSystemMediaSession()
         setupRemoteCommands()
         setRemoteCommandsEnabled(true)
-        let s = AVAudioSession.sharedInstance()
         do {
-            try s.setCategory(
-                .playback,
-                mode: .spokenAudio,
-                policy: .longFormAudio,
-                options: []
-            )
-            try s.setActive(true)
+            try audioSession.activate()
             audioSessionActive = true
+            audioSessionInterrupted = false
             UIApplication.shared.beginReceivingRemoteControlEvents()
-            ttsLog("[TTS][Coordinator] audio session active category=\(s.category.rawValue) mode=\(s.mode.rawValue) secondarySilenced=\(s.secondaryAudioShouldBeSilencedHint)")
             return true
         } catch {
-            audioSessionActive = false
+            // `audioSessionActive` keeps its value: false when starting from idle, still true
+            // when iOS refuses an interrupted session back, so the next play tries again.
             errorMessage = String(format: localized("朗讀失敗：%@"), error.localizedDescription)
             ttsLog("[TTS] Failed to activate audio session: \(error.localizedDescription)")
             return false
         }
+    }
+
+    /// A skip plays the new segment even from a paused narration, so after an interruption it
+    /// activates the session first, as a resume does. Otherwise nothing changes: a skip that
+    /// does not follow an interruption runs on the session it already has.
+    private func reactivateInterruptedAudioSession() -> Bool {
+        guard audioSessionInterrupted else { return true }
+        return activateAudioSession()
     }
 
     private func deactivateAudioSession() {
@@ -1142,8 +1182,9 @@ final class TTSCoordinator: ObservableObject {
         }
         ttsLog("[TTS][Coordinator] deactivating audio session")
         UIApplication.shared.endReceivingRemoteControlEvents()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        audioSession.deactivateNotifyingOthers()
         audioSessionActive = false
+        audioSessionInterrupted = false
     }
 
     private func claimSystemMediaSession() {
@@ -1249,6 +1290,7 @@ final class TTSCoordinator: ObservableObject {
 
         switch type {
         case .began:
+            audioSessionInterrupted = true
             shouldResumeAfterInterruption = isPlaying
             ttsLog("[TTS][Coordinator] audio interruption began shouldResume=\(shouldResumeAfterInterruption)")
             // A call, Siri, or another app taking the session. This is the innocent explanation
@@ -1393,13 +1435,13 @@ final class TTSCoordinator: ObservableObject {
 
     private func syncNowPlayingElapsed(toSegment index: Int, total: Int, restartClock: Bool) {
         guard total > 0 else {
-            nowPlayingStartedAt = restartClock ? Date() : nil
+            nowPlayingStartedAt = restartClock ? now() : nil
             return
         }
         let clampedIndex = min(max(index, 0), max(total - 1, 0))
         let progress = Double(clampedIndex) / Double(max(total, 1))
         nowPlayingElapsed = min(max(nowPlayingDuration * progress, 0), max(nowPlayingDuration, 1))
-        nowPlayingStartedAt = restartClock ? Date() : nil
+        nowPlayingStartedAt = restartClock ? now() : nil
     }
 
     private static func makeNowPlayingArtwork(from image: UIImage?) -> MPMediaItemArtwork? {
@@ -1443,7 +1485,7 @@ final class TTSCoordinator: ObservableObject {
             return
         }
         hasAudiblePlaybackStarted = true
-        nowPlayingStartedAt = isPlaying ? Date() : nil
+        nowPlayingStartedAt = isPlaying ? now() : nil
         updateNowPlaying()
         publishFloatingPlayerState()
     }
@@ -1456,7 +1498,7 @@ final class TTSCoordinator: ObservableObject {
         guard isPlaying, let startedAt = nowPlayingStartedAt else {
             return nowPlayingElapsed
         }
-        return min(max(nowPlayingElapsed + Date().timeIntervalSince(startedAt), 0), max(nowPlayingDuration, 1))
+        return min(max(nowPlayingElapsed + now().timeIntervalSince(startedAt), 0), max(nowPlayingDuration, 1))
     }
 
     private func freezeNowPlayingElapsed() {

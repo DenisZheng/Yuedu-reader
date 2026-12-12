@@ -1130,41 +1130,52 @@ extension ReaderView {
             offsets = offsets?.droppingNarrationPrefix(startCharOffset)
         }
 
-        ttsNarrationOffsets = offsets
-        ttsChapterIndex = chapterIndex
-        ttsPendingChapterIndex = nil
         let anchor = startCharOffset > 0
             ? CoreTextReadingPosition(spineIndex: chapterIndex, charOffset: startCharOffset)
             : .chapterStart(chapterIndex)
+        let narrationTitle = chapterTitle(forSpineIndex: chapterIndex).converted(to: settings.textConversion)
+        let nowPlayingBookTitle = ttsNowPlayingBookTitle(chapterTitle: narrationTitle)
+        // Whether or not the start goes ahead, nothing is being prepared any more.
+        ttsCoordinator.setPreparationNotice(nil)
         // ⟐ ttsSwitch — measuring the 下一章 pile-up before changing anything. See
         // TTSChapterSwitchTrace for what each field separates.
         TTSChapterSwitchTrace.span(target: chapterIndex) { step in
-            setActiveTTSAnchor(anchor, alignReader: shouldSyncReader)
-            step("align")
-            ensureChapterReady(chapterIndex: chapterIndex, priority: .jump)
-            step("ensure")
-            prepareNextTTSChapter(after: chapterIndex)
-            step("prepare")
-            // Resolved here, not in the engine: only the reader knows which book is open,
-            // and the cast is per book. Empty when 多角色朗讀 is off, which is also what
-            // tells the engines not to split the chapter at quote boundaries at all.
-            refreshTTSRoleCast(sampleText: text)
-            ttsCoordinator.setPreparationNotice(nil)
-            ttsCoordinator.speak(
+            // 只有在音频会话成功激活后才提交下一章，避免来电打断后切章被拒导致界面与声音错位。
+            let started = ttsCoordinator.speak(
                 text: text,
-                title: chapterTitle(forSpineIndex: chapterIndex).converted(to: settings.textConversion),
-                bookTitle: ttsNowPlayingBookTitle,
+                title: narrationTitle,
+                bookTitle: nowPlayingBookTitle,
                 author: ttsNowPlayingAuthor,
-                artwork: ttsNowPlayingArtwork(),
+                artwork: ttsNowPlayingArtwork(bookTitle: nowPlayingBookTitle),
                 pronunciationHints: hints,
                 speakerAttributions: dialogue.map {
                     ttsSpeakerAttributions(for: $0, droppingPrefix: sliceOffset, textLength: (text as NSString).length)
+                },
+                commit: {
+                    step("activate")
+                    ttsNarrationOffsets = offsets
+                    ttsChapterIndex = chapterIndex
+                    ttsPendingChapterIndex = nil
+                    setActiveTTSAnchor(anchor, alignReader: shouldSyncReader)
+                    step("align")
+                    ensureChapterReady(chapterIndex: chapterIndex, priority: .jump)
+                    step("ensure")
+                    prepareNextTTSChapter(after: chapterIndex)
+                    step("prepare")
+                    // Resolved here, not in the engine: only the reader knows which book is open,
+                    // and the cast is per book. Empty when 多角色朗讀 is off, which is also what
+                    // tells the engines not to split the chapter at quote boundaries at all.
+                    refreshTTSRoleCast(sampleText: text)
                 }
             )
             step("speak")
+            guard started else { return }
             ttsCoordinator.refreshNowPlayingForSystemSurfaces()
             step("nowPlaying")
         }
+        // True even when the session refused the start: its error is on screen, and the lock
+        // screen's ⏭ (`onNextTrackRequested`) must not fall back to skipping a sentence of
+        // the chapter still loaded.
         return true
     }
 

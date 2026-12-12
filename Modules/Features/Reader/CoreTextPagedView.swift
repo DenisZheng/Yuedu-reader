@@ -543,6 +543,9 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
         /// UIKit pairs `willTransitionTo` with `didFinishAnimating`; this keeps an
         /// unpaired callback from releasing a hold a tapped turn still owns.
         private var nativeTurnHoldsFrameRate = false
+        /// A native turn completed while a newer one was still in flight; the last one
+        /// to finish owes the position for it (`nativeTurnDidFinish`).
+        private var overlappedTurnLanded = false
         /// Where the reader is, and the only thing allowed to say so.
         ///
         /// `private(set)` is the point. Four separate places used to assign this directly
@@ -2395,18 +2398,42 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
                 completed: completed,
                 landed: (readingPage(of: pvc) as? any PageIndexProviding & UIViewController)?.globalPageIndex
             )
+            stackWriteGate.endGesture()
+            AppLogger.render("[CurlTrace] didFinish completed=\(completed) visible=\((readingPage(of: pvc) as? (any PageIndexProviding & UIViewController))?.globalPageIndex ?? -1) binding=\(currentPage)")
+
+            // 仿真 starts a second turn while the first is still animating to its end, and
+            // UIKit reports will, will, did, did. Until the last one is over the stack is
+            // the newer turn's: `viewControllers` already names the page that turn is
+            // heading for, which it may yet abandon. Taking that as this turn's landing
+            // saved a page the reader was never left on, and the write owed from the
+            // gesture went into the running curl (回饋中心 #282, 15:04:26 in its report).
+            // The last `didFinishAnimating` settles for all of them.
+            guard !stackWriteGate.isGestureInProgress else {
+                if completed {
+                    overlappedTurnLanded = true
+                    // The page this turn left is still a neighbour UIKit holds.
+                    heldPlaceholderSpines.removeAll()
+                    for page in previous { recordHeldPlaceholders(in: page) }
+                }
+                return
+            }
             if nativeTurnHoldsFrameRate {
                 nativeTurnHoldsFrameRate = false
                 turnFrameRate.end()
             }
-            stackWriteGate.endGesture()
-            AppLogger.render("[CurlTrace] didFinish completed=\(completed) visible=\((readingPage(of: pvc) as? (any PageIndexProviding & UIViewController))?.globalPageIndex ?? -1) binding=\(currentPage)")
+            let earlierTurnLanded = overlappedTurnLanded
+            overlappedTurnLanded = false
 
             // Any write owed while UIKit held the stack is replayed on the next
             // runloop turn — never inline here. See `drainStackWrites`.
             defer { drainStackWrites(on: pvc) }
 
-            guard completed else {
+            // An abandoned turn on top of one that landed still leaves the reader on a
+            // new page: the one the earlier turn reached, which is what is showing now.
+            if !completed, earlierTurnLanded {
+                ReaderPositionSentry.shared.cancelExpectation()
+            }
+            guard completed || earlierTurnLanded else {
                 // The swipe was abandoned and UIKit put the original page back. There
                 // is no landing to judge.
                 ReaderPositionSentry.shared.cancelExpectation()
@@ -2417,8 +2444,11 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
             }
 
             // 成功翻页后，UIKit 会把刚离开的页当邻页，不一定重新向数据源取页。
-            heldPlaceholderSpines.removeAll()
-            for page in previous { recordHeldPlaceholders(in: page) }
+            // 若本次手势取消但前一次重叠翻页已落页，保留前一次记下的邻页占位。
+            if completed {
+                heldPlaceholderSpines.removeAll()
+                for page in previous { recordHeldPlaceholders(in: page) }
+            }
 
             if pvc.viewControllers?.first is PageBackViewController {
                 if let resolvedPage = syncStablePosition(
