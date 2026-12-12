@@ -4843,3 +4843,12 @@
 "從歷史紀錄移除" = "Remove from History";
 "始終隱藏此作品" = "Always Hide This Work";
 "不再顯示此搜尋詞" = "Never Show This Search Term";
+"設為私密" = "Mark Private";
+"取消私密" = "Unmark Private";
+"設為私密來源" = "Private Source";
+"設為私密分組" = "Mark Group Private";
+"取消私密分組" = "Unmark Group Private";
+"私密" = "Private";
+"將此分類設為私密分組" = "Mark Category as Private Group";
+"私密來源不顯示於聚合列表、探索頁、歷史紀錄與通知，但會保留進度與收藏。" = "Private sources are hidden from smart feeds, Explore, history, and notifications, while keeping progress and favorites.";
+"此來源所在分組已設為私密，將一併套用私密隱藏規則。" = "This source belongs to a private group and inherits its privacy hiding rules.";

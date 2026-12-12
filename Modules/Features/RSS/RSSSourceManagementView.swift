@@ -35,20 +35,57 @@ struct RSSSourceManagementView: View {
         isLoadingSources ? .init() : pages.page(for: resultFilter)
     }
 
+    private var selectedFolder: RSSFolder? {
+        store.orderedFolders().first { RSSSourceBrowse.folder($0.id) == group }
+    }
+
+    private var allSelectedAreDirectlyPrivate: Bool {
+        let ids = selectedForDeletion
+        guard !ids.isEmpty else { return false }
+        let privacy = PrivacySettingsStore.shared
+        return ids.allSatisfy { privacy.isRSSSourceDirectlyPrivate($0) }
+    }
+
     var body: some View {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
         let visible = visiblePage
         List(selection: $selection.ids) {
             Section {
                 RSSSourceGroupPicker(folders: store.orderedFolders(), selection: $group)
                     .selectionDisabled()
+                if let folder = selectedFolder {
+                    Toggle(localized("將此分類設為私密分組"), isOn: Binding(
+                        get: { privacy.isRSSGroupPrivate(folder.name) },
+                        set: { isPrivate in
+                            privacy.setRSSGroupPrivate(isPrivate, groupName: folder.name)
+                            if isPrivate {
+                                store.pruneDeliveredNotifications(for: store.sources(in: folder).map(\.id))
+                            } else {
+                                RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                            }
+                        }
+                    ))
+                    .selectionDisabled()
+                    .accessibilityIdentifier("rss.manage.privateGroupToggle")
+                }
                 if !pages.byKind.isEmpty || resultFilter != nil {
                     resultPages.selectionDisabled()
                 }
             }
             Section {
                 ForEach(visible.rows) { source in
+                    let isPrivate = privacy.isRSSSourcePrivate(source)
                     VStack(alignment: .leading, spacing: DSSpacing.xs) {
-                        Text(source.name).font(DSFont.body).foregroundStyle(DSColor.textPrimary)
+                        HStack(spacing: DSSpacing.xs) {
+                            Text(source.name).font(DSFont.body).foregroundStyle(DSColor.textPrimary)
+                            if isPrivate {
+                                Image(systemName: "lock.fill")
+                                    .font(DSFont.caption)
+                                    .foregroundStyle(DSColor.textSecondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                         Text(source.sourceGroup ?? localized("未分類"))
                             .font(DSFont.caption).foregroundStyle(DSColor.textSecondary)
                         if pages.verifiedIDs.contains(source.id), let result = checker.results[source.id] {
@@ -57,6 +94,7 @@ struct RSSSourceManagementView: View {
                     }
                     .tag(source.id)
                     .accessibilityIdentifier("rss.manage.source.\(source.id)")
+                    .accessibilityValue(isPrivate ? localized("私密") : "")
                 }
             } footer: {
                 if selectionInvalidated {
@@ -166,6 +204,20 @@ struct RSSSourceManagementView: View {
     }
 
     @ViewBuilder private var selectionActions: some View {
+        Button(allSelectedAreDirectlyPrivate ? localized("取消私密") : localized("設為私密")) {
+            guard !isLoadingSources else { return }
+            let ids = Array(selectedForDeletion)
+            guard !ids.isEmpty else { return }
+            let nextPrivate = !allSelectedAreDirectlyPrivate
+            PrivacySettingsStore.shared.setRSSSourcePrivate(nextPrivate, sourceIDs: ids)
+            if nextPrivate {
+                store.pruneDeliveredNotifications(for: ids)
+            } else {
+                RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+            }
+        }
+        .disabled(isLoadingSources || selectedForDeletion.isEmpty)
+        .accessibilityIdentifier("rss.manage.togglePrivate")
         Button(localized("反選")) {
             guard !isLoadingSources else { return }
             selection.invert(visiblePage.ids)

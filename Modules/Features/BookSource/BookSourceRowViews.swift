@@ -189,6 +189,13 @@ struct BookSourceRow: View {
                         .foregroundColor(source.enabled ? .primary : .secondary)
                         .lineLimit(1)
 
+                    if PrivacySettingsStore.shared.isBookSourcePrivate(source) {
+                        Image(systemName: "lock.fill")
+                            .font(DSFont.fixed(size: 11))
+                            .foregroundColor(DSColor.textSecondary)
+                            .accessibilityHidden(true)
+                    }
+
                     if !source.bookSourceGroup.isEmpty {
                         Text("(\(source.bookSourceGroup))")
                             .font(DSFont.fixed(size: 13))
@@ -283,6 +290,16 @@ struct BookSourceRow: View {
                 Label(
                     localized(isSelected ? "取消選取" : "選取此來源配置"),
                     systemImage: isSelected ? "checkmark.circle.fill" : "checkmark.circle")
+            }
+            Button {
+                let privacy = PrivacySettingsStore.shared
+                let nextPrivate = !privacy.isBookSourceDirectlyPrivate(source.bookSourceUrl)
+                privacy.setBookSourcePrivate(nextPrivate, sourceURLs: [source.bookSourceUrl])
+            } label: {
+                let isPrivate = PrivacySettingsStore.shared.isBookSourceDirectlyPrivate(source.bookSourceUrl)
+                Label(
+                    localized(isPrivate ? "取消私密" : "設為私密"),
+                    systemImage: isPrivate ? "lock.open" : "lock.fill")
             }
             Divider()
             Button {
@@ -516,6 +533,13 @@ struct BookSourceGroupHeaderRow: View {
                         .font(DSFont.toolbarIcon)
                         .foregroundStyle(DSColor.textPrimary)
                         .lineLimit(1)
+                    if !group.isPinGroup && group.id != BookSourceRowGroup.defaultGroupID,
+                       PrivacySettingsStore.shared.isBookSourceGroupPrivate(group.name) {
+                        Image(systemName: "lock.fill")
+                            .font(DSFont.caption)
+                            .foregroundColor(DSColor.textSecondary)
+                            .accessibilityHidden(true)
+                    }
                     Text("\(group.sourceIDs.count)")
                         .font(DSFont.fixed(size: 12))
                         .foregroundColor(DSColor.textSecondary)
@@ -549,6 +573,18 @@ struct BookSourceGroupHeaderRow: View {
                     actions.pickMergeTarget(group)
                 } label: {
                     Label(localized("合併到其他分組"), systemImage: "arrow.triangle.merge")
+                }
+                if group.id != BookSourceRowGroup.defaultGroupID {
+                    Button {
+                        let privacy = PrivacySettingsStore.shared
+                        let nextPrivate = !privacy.isBookSourceGroupPrivate(group.name)
+                        privacy.setBookSourceGroupPrivate(nextPrivate, groupName: group.name)
+                    } label: {
+                        let isPrivate = PrivacySettingsStore.shared.isBookSourceGroupPrivate(group.name)
+                        Label(
+                            localized(isPrivate ? "取消私密分組" : "設為私密分組"),
+                            systemImage: isPrivate ? "lock.open" : "lock.fill")
+                    }
                 }
                 Divider()
             }

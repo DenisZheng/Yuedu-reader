@@ -42,7 +42,10 @@ final class BookSourceProvider: HomeSectionProviding {
     var rateLimit: String? { BookSourceManifest.rateLimit(of: source) }
 
     func loadPolicy(for section: HomeSection) -> SectionLoadPolicy? {
-        category(for: section) == nil ? nil : .serialPerSource
+        if case .latest = section.binding, PrivacySettingsStore.shared.isBookSourcePrivate(source) {
+            return nil
+        }
+        return category(for: section) == nil ? nil : .serialPerSource
     }
 
     /// The first page of the section's category: a row's books, or one card of a section of lists

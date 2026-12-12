@@ -163,6 +163,7 @@ final class RSSStore: ObservableObject {
             !articleIDs.contains(key) && !sourceIDs.contains(value.sourceID ?? "")
                 && !(legacyIDs.contains(key) && articleIndex.legacyIDs[key] == nil)
         }
+        PrivacySettingsStore.shared.setRSSSourcePrivate(false, sourceIDs: ids)
         save()
     }
 
@@ -232,6 +233,7 @@ final class RSSStore: ObservableObject {
 
         let oldName = folders[index].name
         folders[index].name = newName
+        PrivacySettingsStore.shared.renameRSSGroup(from: oldName, to: newName)
         for sourceIndex in sources.indices where sourceGroup(sources[sourceIndex].sourceGroup, matches: oldName) {
             let id = sources[sourceIndex].id
             mutateSources(invalidating: [id]) { sources[sourceIndex].sourceGroup = newName }
@@ -450,11 +452,12 @@ final class RSSStore: ObservableObject {
         let cache: [String: [RSSArticleRecord]]
         let statuses: [String: RSSArticleStatus]
         let locations: [String: (sourceID: String, index: Int)]
+        let privacy: PrivacySettingsStore.RSSPrivacySnapshot
 
         func ordered(for kind: RSSSmartFeedKind?) -> [RSSArticleRecord] {
             var records: [RSSArticleRecord] = []
             let calendar = Calendar.current
-            for source in sources {
+            for source in sources where !privacy.isPrivate(source) {
                 for (index, record) in (cache[source.id] ?? []).enumerated() {
                     guard let location = locations[record.id], location.sourceID == source.id, location.index == index else { continue }
                     let article = record.applying(status: statuses[record.id])
@@ -481,20 +484,26 @@ final class RSSStore: ObservableObject {
         }
     }
 
-    private var articleSnapshot: ArticleSnapshot {
-        .init(sources: sources, cache: cachedArticlesBySource, statuses: articleStatuses, locations: articleIndex.locations)
+    private func makeArticleSnapshot(privacy: PrivacySettingsStore.RSSPrivacySnapshot) -> ArticleSnapshot {
+        .init(sources: sources, cache: cachedArticlesBySource, statuses: articleStatuses,
+              locations: articleIndex.locations, privacy: privacy)
     }
 
-    func timeline(for kind: RSSSmartFeedKind) async -> Timeline {
-        await articleSnapshot.timeline(for: kind)
+    func timeline(for kind: RSSSmartFeedKind,
+                  privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) async -> Timeline {
+        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        return await makeArticleSnapshot(privacy: effective).timeline(for: kind)
     }
 
-    func articles(for smartFeed: RSSSmartFeedKind) -> [RSSArticleRecord] {
-        articleSnapshot.ordered(for: smartFeed)
+    func articles(for smartFeed: RSSSmartFeedKind,
+                  privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> [RSSArticleRecord] {
+        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        return makeArticleSnapshot(privacy: effective).ordered(for: smartFeed)
     }
 
-    func allArticles() -> [RSSArticleRecord] {
-        articleSnapshot.ordered(for: nil)
+    func allArticles(privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> [RSSArticleRecord] {
+        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        return makeArticleSnapshot(privacy: effective).ordered(for: nil)
     }
 
 
@@ -621,9 +630,11 @@ final class RSSStore: ObservableObject {
         }
     }
 
-    func unreadCount(for smartFeed: RSSSmartFeedKind) -> Int {
+    func unreadCount(for smartFeed: RSSSmartFeedKind,
+                     privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> Int {
+        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
         var count = 0
-        for source in sources {
+        for source in sources where !effective.isPrivate(source) {
             for (index, article) in (cachedArticlesBySource[source.id] ?? []).enumerated()
                 where articleIndex.locations[article.id]?.index == index && !isRead(article) {
                 switch smartFeed {
@@ -639,10 +650,21 @@ final class RSSStore: ObservableObject {
         return count
     }
 
-    func totalUnreadCount() -> Int {
-        sources.reduce(0) { partial, source in
-            partial + unreadCount(for: source.id)
+    func totalUnreadCount(privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> Int {
+        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        return sources.reduce(0) { partial, source in
+            guard !effective.isPrivate(source) else { return partial }
+            return partial + unreadCount(for: source.id)
         }
+    }
+
+    /// 将源设为私密后清理已送达的新文章通知并同步刷新角标。
+    func pruneDeliveredNotifications(for sourceIDs: [String]) {
+        let articleIDs = sourceIDs.flatMap { (cachedArticlesBySource[$0] ?? []).map(\.id) }
+        if !articleIDs.isEmpty {
+            RSSNotificationManager.shared.removeDeliveredNotifications(articleIDs: articleIDs)
+        }
+        RSSNotificationManager.shared.updateBadge(unreadCount: totalUnreadCount())
     }
 
     func lastFetchedAt(for sourceID: String) -> Date? {

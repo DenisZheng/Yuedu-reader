@@ -73,17 +73,32 @@ struct RSSSourceGroupPicker: View {
 struct RSSSourceGridLabel: View {
     let source: RSSSource
     let unreadCount: Int
+    var isPrivate: Bool = false
     @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
         VStack(spacing: DSSpacing.sm) {
-            RSSFaviconView(source: source, size: DSLayout.rssThumbnailSide)
-                .accessibilityHidden(true)
+            ZStack(alignment: .bottomTrailing) {
+                RSSFaviconView(source: source, size: DSLayout.rssThumbnailSide)
+                    .accessibilityHidden(true)
+                if isPrivate {
+                    Image(systemName: "lock.fill")
+                        .font(DSFont.caption2)
+                        .foregroundStyle(DSColor.textSecondary)
+                        .padding(DSSpacing.xs)
+                        .background(DSColor.surface, in: Circle())
+                        .accessibilityHidden(true)
+                }
+            }
             Text(source.name)
                 .font(DSFont.subheadline)
                 .foregroundStyle(DSColor.textPrimary)
                 .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                 .multilineTextAlignment(.center)
-            if unreadCount > 0 {
+            if isPrivate {
+                Text(localized("私密"))
+                    .font(DSFont.caption2)
+                    .foregroundStyle(DSColor.textSecondary)
+            } else if unreadCount > 0 {
                 Text(String(format: localized("%d 未讀"), unreadCount))
                     .font(DSFont.caption)
                     .foregroundStyle(DSColor.textSecondary)

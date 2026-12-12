@@ -50,7 +50,9 @@ final class RSSNotificationManager: Sendable {
     /// Send local notifications for new unread articles whose source has notifications enabled.
     @MainActor
     func notifyNewArticles(_ articles: [RSSArticleRecord], source: RSSSource) {
-        guard source.newArticleNotificationsEnabled, !articles.isEmpty else { return }
+        guard source.newArticleNotificationsEnabled,
+              !PrivacySettingsStore.shared.isRSSSourcePrivate(source),
+              !articles.isEmpty else { return }
 
         let unreadCount = RSSStore.shared.totalUnreadCount()
         for article in articles {

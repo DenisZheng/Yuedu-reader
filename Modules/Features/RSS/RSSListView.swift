@@ -431,7 +431,8 @@ struct RSSListView: View {
     }
 
     private var smartFeedsSection: some View {
-        RSSHomeSection(
+        let _ = PrivacySettingsStore.shared.revision
+        return RSSHomeSection(
             title: localized("訂閱"),
             unreadCount: 0,
             isExpanded: $smartFeedsExpanded
@@ -462,7 +463,8 @@ struct RSSListView: View {
     }
 
     private var localFeedsSection: some View {
-        RSSHomeSection(
+        let _ = PrivacySettingsStore.shared.revision
+        return RSSHomeSection(
             title: localized("本機"),
             unreadCount: store.totalUnreadCount(),
             isExpanded: $localFeedsExpanded
@@ -502,8 +504,10 @@ struct RSSListView: View {
     }
 
     private func folderRow(_ folder: RSSFolder) -> some View {
+        let _ = PrivacySettingsStore.shared.revision
         let isExpanded = !collapsedFolderIDs.contains(folder.id)
-        let unreadCount = store.unreadCount(for: folder)
+        let isPrivateGroup = PrivacySettingsStore.shared.isRSSGroupPrivate(folder.name)
+        let unreadCount = isPrivateGroup ? 0 : store.unreadCount(for: folder)
 
         return Button {
             toggleFolder(folder)
@@ -511,7 +515,8 @@ struct RSSListView: View {
             RSSMainFeedFolderRow(
                 title: folder.name,
                 unreadCount: unreadCount,
-                isExpanded: isExpanded
+                isExpanded: isExpanded,
+                isPrivate: isPrivateGroup
             )
         }
         .buttonStyle(.plain)
@@ -522,6 +527,21 @@ struct RSSListView: View {
                 } label: {
                     Label(localized("標記全部已讀"), systemImage: "checkmark.circle")
                 }
+            }
+
+            Button {
+                let nextPrivate = !isPrivateGroup
+                PrivacySettingsStore.shared.setRSSGroupPrivate(nextPrivate, groupName: folder.name)
+                if nextPrivate {
+                    store.pruneDeliveredNotifications(for: store.sources(in: folder).map(\.id))
+                } else {
+                    RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                }
+            } label: {
+                Label(
+                    isPrivateGroup ? localized("取消私密分組") : localized("設為私密分組"),
+                    systemImage: isPrivateGroup ? "lock.open" : "lock.fill"
+                )
             }
 
             Button {
@@ -559,15 +579,20 @@ struct RSSListView: View {
     }
 
     private func sourceRow(_ source: RSSSource, indent: CGFloat, grid: Bool = false) -> some View {
-        NavigationLink(destination: RSSFeedView(source: source, store: store)) {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
+        let isPrivate = privacy.isRSSSourcePrivate(source)
+        let isDirectlyPrivate = privacy.isRSSSourceDirectlyPrivate(source.id)
+        return NavigationLink(destination: RSSFeedView(source: source, store: store)) {
             if grid {
-                RSSSourceGridLabel(source: source, unreadCount: store.unreadCount(for: source.id))
+                RSSSourceGridLabel(source: source, unreadCount: isPrivate ? 0 : store.unreadCount(for: source.id), isPrivate: isPrivate)
             } else {
                 RSSMainFeedRow(
                     title: source.name,
-                    unreadCount: store.unreadCount(for: source.id),
+                    unreadCount: isPrivate ? 0 : store.unreadCount(for: source.id),
                     icon: .source(source),
-                    indent: indent
+                    indent: indent,
+                    isPrivate: isPrivate
                 )
             }
         }
@@ -579,6 +604,21 @@ struct RSSListView: View {
                 sourceForInfo = source
             } label: {
                 Label(localized("取得資訊"), systemImage: "info.circle")
+            }
+
+            Button {
+                let nextPrivate = !isDirectlyPrivate
+                privacy.setRSSSourcePrivate(nextPrivate, sourceIDs: [source.id])
+                if nextPrivate {
+                    store.pruneDeliveredNotifications(for: [source.id])
+                } else {
+                    RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                }
+            } label: {
+                Label(
+                    isDirectlyPrivate ? localized("取消私密") : localized("設為私密"),
+                    systemImage: isDirectlyPrivate ? "lock.open" : "lock.fill"
+                )
             }
 
             if let homeRoute = source.homepageLinkRoute, homeRoute != .unopenable {
@@ -1390,18 +1430,27 @@ private struct RSSMainFeedFolderRow: View {
     let title: String
     let unreadCount: Int
     let isExpanded: Bool
+    var isPrivate: Bool = false
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "folder")
+            Image(systemName: isPrivate ? "folder.fill.badge.person.crop" : "folder")
                 .font(DSFont.fixed(size: 20, weight: .semibold))
                 .foregroundStyle(DSColor.accent)
                 .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
 
             Text(title)
                 .font(DSFont.body)
                 .foregroundStyle(DSColor.textPrimary)
                 .lineLimit(1)
+
+            if isPrivate {
+                Image(systemName: "lock.fill")
+                    .font(DSFont.caption)
+                    .foregroundStyle(DSColor.textSecondary)
+                    .accessibilityHidden(true)
+            }
 
             Spacer()
 
@@ -1416,11 +1465,13 @@ private struct RSSMainFeedFolderRow: View {
                 .foregroundStyle(DSColor.textSecondary)
                 .rotationEffect(.degrees(isExpanded ? 0 : -90))
                 .frame(width: 16)
+                .accessibilityHidden(true)
         }
         .padding(.horizontal, 24)
         .frame(minHeight: 56)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityValue(isPrivate ? localized("私密") : "")
     }
 }
 
@@ -1429,6 +1480,7 @@ private struct RSSMainFeedRow: View {
     let unreadCount: Int
     let icon: RSSMainFeedIcon
     var indent: CGFloat = 0
+    var isPrivate: Bool = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1438,6 +1490,13 @@ private struct RSSMainFeedRow: View {
                 .font(DSFont.body)
                 .foregroundStyle(DSColor.textPrimary)
                 .lineLimit(1)
+
+            if isPrivate {
+                Image(systemName: "lock.fill")
+                    .font(DSFont.caption)
+                    .foregroundStyle(DSColor.textSecondary)
+                    .accessibilityHidden(true)
+            }
 
             Spacer()
 
@@ -1452,6 +1511,7 @@ private struct RSSMainFeedRow: View {
         .frame(minHeight: 56)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityValue(isPrivate ? localized("私密") : "")
     }
 
     @ViewBuilder

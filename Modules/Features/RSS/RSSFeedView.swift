@@ -41,6 +41,7 @@ struct RSSSmartFeedView: View {
     private struct TimelineKey: Equatable {
         let kind: RSSSmartFeedKind
         let revision: UInt64
+        let privacyRevision: UInt64
         let day: Date?
     }
 
@@ -57,6 +58,7 @@ struct RSSSmartFeedView: View {
 
     var body: some View {
         let key = TimelineKey(kind: kind, revision: store.sourceBrowseRevision,
+                              privacyRevision: PrivacySettingsStore.shared.revision,
                               day: kind == .today ? Calendar.current.startOfDay(for: .now) : nil)
         let search = SearchKey(timeline: loadedKey, filter: filter, query: searchText)
         let unreadCount = timeline?.unread ?? 0

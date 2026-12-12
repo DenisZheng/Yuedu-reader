@@ -38,6 +38,30 @@ struct RSSSourceSettingsView: View {
                 .interfaceSectionSurface()
             }
             Section {
+                let privacy = PrivacySettingsStore.shared
+                let _ = privacy.revision
+                Toggle(localized("設為私密來源"), isOn: Binding(
+                    get: { privacy.isRSSSourceDirectlyPrivate(source.id) },
+                    set: { isPrivate in
+                        privacy.setRSSSourcePrivate(isPrivate, sourceIDs: [source.id])
+                        if isPrivate {
+                            store.pruneDeliveredNotifications(for: [source.id])
+                        } else {
+                            RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                        }
+                    }
+                ))
+                .accessibilityIdentifier("rss.settings.private")
+            } footer: {
+                let isGroupPrivate = PrivacySettingsStore.shared.isRSSGroupPrivate(source.sourceGroup)
+                Text(localized(isGroupPrivate
+                               ? "此來源所在分組已設為私密，將一併套用私密隱藏規則。"
+                               : "私密來源不顯示於聚合列表、探索頁、歷史紀錄與通知，但會保留進度與收藏。"))
+                    .dsSectionFooter()
+            }
+            .interfaceSectionSurface()
+
+            Section {
                 toggle(localized("啟用"), \.enabled, source, id: "rss.settings.enabled")
                 toggle(localized("執行 JavaScript"), \.enableJs, source, id: "rss.settings.enableJs")
                 toggle(localized("啟用 CookieJar"), \.enabledCookieJar, source, id: "rss.settings.cookieJar")
