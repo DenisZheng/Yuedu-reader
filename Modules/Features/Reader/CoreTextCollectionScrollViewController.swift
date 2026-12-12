@@ -176,6 +176,8 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
     /// A restore whose target was not laid out yet: the arriving layout re-applies
     /// it exactly. Dropped as soon as the user starts scrolling.
     private var restoreAwaitingLayout: CoreTextReadingPosition?
+    // 占位块比一屏短，插入上一章时屏幕顶端可能暂时落在上一章，不能据此改写跳章目标。
+    private var restoreAwaitingContent = false
     /// Layout is requested ahead of the viewport in the direction of travel.
     private var lastViewportRequestY: CGFloat?
     private var viewportRequestDirection: CGFloat = 1
@@ -1192,15 +1194,13 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
             return
         }
         if hasAppliedReadingPosition, scrollAxis == .vertical,
-           let anchor = visibleVerticalAnchor() {
-            // A chapter arriving while the finger is moving must preserve the
-            // live cell's source position, not the last scroll-end checkpoint.
-            // Read the old cell itself: engine indices already include the insertion.
-            // The anchor's chapter keeps its committed snapshot; a region it
-            // still lacks is requested below and arrives as its own transaction.
+           let anchor = chapterInsertionAnchor() {
             isResolvingViewport = true
             commitViewportGeometry(anchor: anchor, cause: "chapterInsertion")
             isResolvingViewport = false
+            if restoreAwaitingContent, !engine.isLoadingPlaceholder(forChapter: anchor.spine) {
+                applyReadingPositionIfPossible(force: true, cause: .chunkInsertion)
+            }
             resolveVisibleViewport()
             return
         }
@@ -1314,6 +1314,7 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
             engine.chunks.map(\.chapterIndex),
             cause: cause
         )
+        restoreAwaitingContent = scrollAxis == .vertical && engine.isLoadingPlaceholder(forChapter: target.spineIndex)
         hasAppliedReadingPosition = true
         if let crossing = segmentCrossStart {
             // The first position applied after a crossing is its landing, or a command that replaced it.
@@ -1683,6 +1684,7 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
     }
 
     private func visibleProgressChapter() -> Int {
+        if restoreAwaitingContent, let readingPosition { return readingPosition.spineIndex }
         let chunks = engine.chunks
         guard !chunks.isEmpty else { return pendingInitialChapter }
         let row = visibleProgressRow()
@@ -1880,6 +1882,13 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
             axisOffset,
             collectionView.window == nil ? "no" : "yes"
         )
+    }
+
+    private func chapterInsertionAnchor() -> ViewportAnchor? {
+        // 正常滚动时从旧单元读位置，因为引擎下标已包含新章。等待时随布局保持目标，避免反复触发边缘预取。
+        guard restoreAwaitingContent, let target = readingPosition else { return visibleVerticalAnchor() }
+        return ViewportAnchor(spine: target.spineIndex, offset: engine.displayOffset(for: target),
+                              screenY: collectionView.adjustedContentInset.top)
     }
 
     private func visibleVerticalAnchor() -> ViewportAnchor? {
@@ -2381,6 +2390,7 @@ extension CoreTextCollectionScrollViewController: UICollectionViewDataSource, UI
         // The reader now decides the position; a layout arriving later must
         // keep what is on screen instead of returning to the restore target.
         restoreAwaitingLayout = nil
+        restoreAwaitingContent = false
         onUserScrollBegan?()
     }
 
@@ -2409,7 +2419,8 @@ extension CoreTextCollectionScrollViewController: UICollectionViewDataSource, UI
     /// Lifecycle saves sample the same live anchor as a settled gesture. Leaving
     /// during a drag/auto-scroll must not flush an older gesture's checkpoint.
     func positionForPersistence() -> CoreTextReadingPosition? {
-        guard hasAppliedReadingPosition, !isApplyingReadingPosition, !isResolvingViewport else { return nil }
+        guard hasAppliedReadingPosition, !restoreAwaitingContent,
+              !isApplyingReadingPosition, !isResolvingViewport else { return nil }
         // On the way to another segment or axis: the reader's session already holds where they are going.
         guard segmentCrossStart == nil, !awaitsAxisReset else { return nil }
         return visibleCanonicalPosition()

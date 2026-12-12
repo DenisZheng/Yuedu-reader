@@ -155,6 +155,7 @@ private struct VerticalTOCColumn: View {
                     style: .continuous
                 )
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityValue(isUncached ? localized("未下載") : "")
@@ -477,6 +478,8 @@ struct ReaderTOCView: View {
                         .fill(Color.primary.opacity(0.07))
                 }
             }
+            // 普通按钮默认不响应标题和下载标记之间的空白，整行都应能选章。
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityValue(uncachedChapterIndexes.contains(chapter.index) ? localized("未下載") : "")
@@ -511,7 +514,8 @@ struct ReaderTOCView: View {
     )
 }
 
-#Preview("目錄・線上書更新時間") {
+#Preview("目錄・線上書更新時間與整行點選") {
+    @Previewable @State var selection = "範例書名"
     ReaderTOCView(
         chapters: [
             BookChapter(index: 0, title: "第一卷 風起", content: ""),
@@ -520,7 +524,7 @@ struct ReaderTOCView: View {
                         updateTime: "第一卷 | 2026-10-02 08:00"),
             BookChapter(index: 3, title: "第三章 抉擇", content: ""),
         ],
-        bookTitle: "範例書名",
+        bookTitle: selection,
         bookID: nil,
         currentPage: 0,
         totalPages: 0,
@@ -530,12 +534,13 @@ struct ReaderTOCView: View {
         currentIndex: 1,
         currentChapterID: nil,
         uncachedChapterIndexes: [2, 3],
-        onSelectChapter: { _ in },
+        onSelectChapter: { selection = $0.title },
         isPresented: .constant(true)
     )
 }
 
-#Preview("目錄・直排未快取") {
+#Preview("目錄・直排未快取與整欄點選") {
+    @Previewable @State var selection = "範例書名"
     ReaderTOCView(
         chapters: [
             BookChapter(index: 0, title: "第一章 序幕", content: ""),
@@ -543,7 +548,7 @@ struct ReaderTOCView: View {
             BookChapter(index: 2, title: "第三章 抉擇", content: ""),
             BookChapter(index: 3, title: "第四章 歸途", content: ""),
         ],
-        bookTitle: "範例書名",
+        bookTitle: selection,
         bookID: nil,
         currentPage: 0,
         totalPages: 0,
@@ -553,7 +558,7 @@ struct ReaderTOCView: View {
         currentIndex: 1,
         currentChapterID: nil,
         uncachedChapterIndexes: [2, 3],
-        onSelectChapter: { _ in },
+        onSelectChapter: { selection = $0.title },
         isPresented: .constant(true)
     )
 }

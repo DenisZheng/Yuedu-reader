@@ -142,6 +142,57 @@ struct CoreTextScrollOnlineCacheTests {
         #expect(renderedText(in: engine).contains("Current chapter body"))
     }
 
+    @Test("滚动跳到未下载的第 40 章，保持目标位置直到读者手动滚动", .serialized, arguments: [
+        (order: [39, 38, 40], drag: false), (order: [38, 39, 40], drag: false),
+        (order: [40, 38, 39], drag: false), (order: [38, 39, 40], drag: true),
+    ])
+    func jumpKeepsUncachedDestination(order: [Int], drag: Bool) async throws {
+        let builder = MutableOnlineLikeBuilder(chapterCount: 60)
+        let text = String(repeating: "测试章节正文，用于检查第一个可见段落。\n", count: 120)
+        builder.cachedChapters = [0: text, 1: text]
+        let engine = CoreTextScrollEngine(builder: builder, renderSettings: makeSettings())
+        var requests: [Int] = []
+        engine.onChapterContentRequired = { requests.append($0) }
+        let controller = CoreTextCollectionScrollViewController(
+            engine: engine, axis: .vertical, sideInsets: .init(left: 24, right: 24),
+            verticalInset: 16, backgroundColor: .white
+        )
+        controller.setInitialPosition(chapter: 0, charOffset: 300)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try #require(await eventually(controller.view) { engine.isReady && engine.chapterRanges[1] != nil })
+        controller.requestReslice(at: 39)
+        try #require(await eventually(controller.view) { engine.chapterRanges[39] != nil })
+        engine.ensureChapterAhead(of: 39)
+        engine.ensureChapterBehind(of: 39)
+        try #require(await eventually(controller.view) { order.allSatisfy { engine.chapterRanges[$0] != nil } })
+        #expect(controller.positionForPersistence() == nil)
+        var expected = CoreTextReadingPosition.chapterStart(39)
+        for chapter in order {
+            builder.cachedChapters[chapter] = text
+            try #require(await engine.retryChapterIfNeeded(chapter))
+            controller.view.layoutIfNeeded()
+            if drag && chapter == 38 {
+                let collection = try #require(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+                controller.scrollViewWillBeginDragging(collection)
+                collection.setContentOffset(CGPoint(x: 0, y: 400), animated: false)
+                collection.layoutIfNeeded()
+                expected = try #require(controller.positionForPersistence())
+                #expect(expected.spineIndex == 38)
+                #expect(expected.charOffset > 0)
+            }
+        }
+        await engine.waitForViewportIdle()
+        #expect(controller.positionForPersistence() == expected)
+        if !drag {
+            #expect(requests.sorted() == [38, 39, 40])
+        }
+    }
+
     @Test("refreshing a loaded scroll chapter replaces its rendered content")
     func refreshingLoadedChapterReplacesRenderedContent() async throws {
         let builder = MutableOnlineLikeBuilder(chapterCount: 1)

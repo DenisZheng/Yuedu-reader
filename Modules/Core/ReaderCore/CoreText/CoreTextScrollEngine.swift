@@ -41,6 +41,10 @@ final class CoreTextScrollEngine: ObservableObject, ScrollReaderEngine {
         didSet { if chapterTranslations != oldValue { displayedTextAnnotations = displayed(textAnnotations) } }
     }
 
+    func isLoadingPlaceholder(forChapter chapter: Int) -> Bool {
+        placeholderChapters.contains(chapter)
+    }
+
     /// Scroll-only chapters need not exist in the paged engine's layout cache.
     /// Every chunk retains its chapter text in canonical UTF-16 offset space.
     func chapterText(forSpine spine: Int) -> String? {

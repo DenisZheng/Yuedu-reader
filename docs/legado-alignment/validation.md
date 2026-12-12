@@ -2295,3 +2295,28 @@ YUEDU_DEST="$(bash scripts/sim.sh dest 'iPad mini')" bash scripts/xctest.sh -- \
 ```
 
 iPhone 18 Pro Max：`Test run with 6 tests in 2 suites passed`、`Executed 5 tests, with 0 failures`。iPad mini（A20 Pro）：两项搜索和深色大字方格共 `Executed 3 tests, with 0 failures`。两次均为 `** TEST SUCCEEDED **`。复用五语文案，`ruby scripts/check_localizations.rb` 输出 `Localization OK: Resources/*.lproj/Localizable.strings (5 files, 4415 keys)`。未验真机、iOS 17、人工 VoiceOver 或系统文件保存操作。回退只需撤回首页搜索、筛选条件及配套测试，无存储或数据迁移。
+
+## 在线文本书首次从目录跳到未下载章节（2026-12-12）
+
+Xcode 27.2，iPhone 18 Pro Max 模拟器，iOS 27.2。使用本机回环服务和临时书架、临时书源，每次生成一本 60 章的在线文本书。通过启动参数指定排版，不清除模拟器的已有设置。
+
+1. 修复前从第一章点第 40 章标题与云朵之间的空白，目录未关闭，目标请求 0 次。同一阅读会话中改点标题即可打开。扩大横排整行、直排整列的点击范围后，翻页和直排通过。滚动模式目录关闭，目标章返回 HTTP 200，但页眉是第 40 章，正文是第 39 章。
+2. 第 40 章的加载占位块不足一屏。前一章插入后，滚动阅读器误把屏幕顶部的第 39 章当成应保持的位置。把第 39、40、41 章正文按三种顺序交付，修复前三次都停在第 39 章。现在等待期间保留目录指定的位置，不把临时位置写回进度，正文到达后再定位；手动滚动后优先保留读者所在行。
+3. 首轮定位修复通过 14 项测试和 3 项界面测试，但慢响应时反复对占位块定位会触发额外预取。改为随布局调整占位位置后，三种顺序都落在第 40 章开头，滚动引擎只向内容层索取第 39、40、41 章各一次。手动滚到上一章的用例在其余正文到达后仍保留同一行。
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  -only-testing:'yuedu appTests/CoreTextScrollOnlineCacheTests' \
+  -only-testing:'yuedu appTests/ContinuousScrollRestoreTests' \
+  -only-testing:'yuedu appTests/ReaderScrollPresentationTests'
+# 在另一个终端启动本机合成书服务，再运行界面测试。
+# python3 -I -c 'import runpy; f=runpy.run_path("scripts/reader_chrome_fixture.py"); f["ThreadingHTTPServer"](("127.0.0.1",f["PORT"]),f["Handler"]).serve_forever()'
+bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  -only-testing:'yuedu appUITests/ReaderOnlineChapterJumpUITests'
+```
+
+- 首轮单测另含 `CoreTextScrollTests/horizontalRTLJumpToNextChapterLandsOnItsFirstColumn()`。界面测试 `Executed 3 tests, with 0 failures`，横排翻页、滚动及直排均点击空白处并检查正文中的章节标记。翻页和滚动还返回首章、退出重进、再打开第 40 章；各自整段流程第 40 章仅请求一次。
+- 收紧预取后复验：`Test run with 13 tests in 3 suites passed`；单独指定 `ReaderOnlineChapterJumpUITests/testScrollJumpToUncachedChapter`，`Executed 1 test, with 0 failures`。两次均为 `** TEST SUCCEEDED **`。界面测试含应用正常预取，本机服务收到第 1 至 3、38 至 42 章各一次，均为 HTTP 200。
+- 日志在本地 `.git/chapter-jump.HVvLO3/`。未验真机或用户原书源。回退只涉及 `ReaderTOCViews.swift`、`CoreTextCollectionScrollViewController.swift`、`CoreTextScrollEngine.swift` 及两份文本测试，不需要修改书库或缓存。
