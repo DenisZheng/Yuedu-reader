@@ -25,7 +25,7 @@ struct SettingsView: View {
     @State private var didAutoOpenDiagnostics = false
     #endif
     private enum LocalRoute: Hashable {
-        case diagnostics, rssNotifications
+        case diagnostics, rssNotifications, privacyHistory
     }
 
     private var appLanguageFooter: String {
@@ -83,6 +83,13 @@ struct SettingsView: View {
                                 .labelStyle(IconConsistentLabelStyle())
                         }
                         .accessibilityIdentifier("settings_rss_notifications")
+
+                        NavigationLink(value: LocalRoute.privacyHistory) {
+                            Label(localized("隱私與歷史紀錄"), systemImage: "hand.raised")
+                                .foregroundColor(DSColor.textPrimary)
+                                .labelStyle(IconConsistentLabelStyle())
+                        }
+                        .accessibilityIdentifier("settings_privacy_history")
                     } header: {
                         Text(localized("設定分組：一般"))
                             .foregroundStyle(DSColor.textSecondary)
@@ -262,6 +269,7 @@ struct SettingsView: View {
                 switch route {
                 case .diagnostics: DiagnosticsView()
                 case .rssNotifications: RSSNotificationSettingsView()
+                case .privacyHistory: PrivacySettingsView()
                 }
             }
             #if DEBUG

@@ -93,6 +93,7 @@ struct DismissalSequencedPresentationTests {
             Set(RSSHomeActionRoute.allCases) == Set<RSSHomeActionRoute>([
                 .markAllRead,
                 .toggleHideRead,
+                .togglePrivacyMode,
                 .organize,
                 .manage,
                 .toggleGrid,

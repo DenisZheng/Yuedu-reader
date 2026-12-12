@@ -306,6 +306,11 @@ struct BookSearchView: View {
     var body: some View {
         AdaptiveContentContainer(maxWidth: DSLayout.readableExpandedWidth) {
             VStack(spacing: 0) {
+                if PrivacySettingsStore.shared.isPrivacyModeActive {
+                    PrivacyModeBanner {
+                        PrivacySettingsStore.shared.isPrivacyModeActive = false
+                    }
+                }
                 // No rule under the scope row: as in Apple Books' search, the content
                 // starts below the controls, and on iOS 26 the list's soft scroll edge
                 // marks where it slides out of view.
@@ -357,6 +362,19 @@ struct BookSearchView: View {
         .pageBackgroundToolbar(for: .search)
         .navigationTitle(localized("搜索"))
         .toolbarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                let isPrivateMode = PrivacySettingsStore.shared.isPrivacyModeActive
+                Button {
+                    PrivacySettingsStore.shared.isPrivacyModeActive.toggle()
+                } label: {
+                    Image(systemName: isPrivateMode ? "eye.slash.circle.fill" : "eye.slash.circle")
+                        .foregroundStyle(isPrivateMode ? DSColor.accent : DSColor.textPrimary)
+                }
+                .accessibilityLabel(localized(isPrivateMode ? "退出隱私模式" : "隱私模式"))
+                .accessibilityIdentifier("search.privacyMode")
+            }
+        }
         // Declared here, outside the lazy result containers, so the navigation
         // stack can always see the active destination.
         .modifier(

@@ -13,6 +13,7 @@ private enum RSSAddPresentationRoute: Hashable {
 enum RSSHomeActionRoute: Hashable, CaseIterable {
     case markAllRead
     case toggleHideRead
+    case togglePrivacyMode
     case organize
     case manage
     case toggleGrid
@@ -118,6 +119,12 @@ struct RSSListView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
+                        if PrivacySettingsStore.shared.isPrivacyModeActive {
+                            PrivacyModeBanner {
+                                PrivacySettingsStore.shared.isPrivacyModeActive = false
+                            }
+                            .padding(.horizontal, -20)
+                        }
                         if key?.isSearching != true { smartFeedsSection }
                         if let key {
                             sourceBrowseSection(key)
@@ -229,6 +236,15 @@ struct RSSListView: View {
                                 systemImage: hideReadFeeds
                                     ? "line.3.horizontal.decrease.circle.fill"
                                     : "line.3.horizontal.decrease.circle"
+                            ),
+                            DismissalSequencedAction(
+                                route: .togglePrivacyMode,
+                                title: PrivacySettingsStore.shared.isPrivacyModeActive
+                                    ? localized("退出隱私模式")
+                                    : localized("隱私模式"),
+                                systemImage: PrivacySettingsStore.shared.isPrivacyModeActive
+                                    ? "eye.slash.circle.fill"
+                                    : "eye.slash.circle"
                             ),
                             DismissalSequencedAction(
                                 route: .manage,
@@ -869,9 +885,11 @@ struct RSSListView: View {
         } else {
             RSSHomeTopMenu(
                 hideReadFeeds: hideReadFeeds,
+                isPrivacyModeActive: PrivacySettingsStore.shared.isPrivacyModeActive,
                 hasSources: !store.sources.isEmpty,
                 hasUnreadArticles: store.totalUnreadCount() > 0,
                 onToggleHideRead: { hideReadFeeds.toggle() },
+                onTogglePrivacyMode: { PrivacySettingsStore.shared.isPrivacyModeActive.toggle() },
                 onMarkAllRead: { store.markAllRead() },
                 onOrganize: { showOrganize = true },
                 showsGrid: showsSourceGrid,
@@ -911,6 +929,8 @@ struct RSSListView: View {
             store.markAllRead()
         case .toggleHideRead:
             hideReadFeeds.toggle()
+        case .togglePrivacyMode:
+            PrivacySettingsStore.shared.isPrivacyModeActive.toggle()
         case .organize:
             showOrganize = true
         case .manage:
@@ -1159,9 +1179,11 @@ private struct RSSHomeAddMenu: View {
 
 private struct RSSHomeTopMenu: View {
     let hideReadFeeds: Bool
+    let isPrivacyModeActive: Bool
     let hasSources: Bool
     let hasUnreadArticles: Bool
     let onToggleHideRead: () -> Void
+    let onTogglePrivacyMode: () -> Void
     let onMarkAllRead: () -> Void
     let onOrganize: () -> Void
     let showsGrid: Bool
@@ -1173,6 +1195,13 @@ private struct RSSHomeTopMenu: View {
 
     var body: some View {
         Menu {
+            Button(action: onTogglePrivacyMode) {
+                Label(
+                    localized(isPrivacyModeActive ? "退出隱私模式" : "隱私模式"),
+                    systemImage: isPrivacyModeActive ? "eye.slash.circle.fill" : "eye.slash.circle"
+                )
+            }
+            Divider()
             Button(action: onManage) {
                 Label(localized("管理訂閱源"), systemImage: "checklist")
             }

@@ -271,7 +271,9 @@ struct ReaderBookSearchView: View {
     private func submit(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        history = history.recording(trimmed)
+        if PrivacySettingsStore.shared.shouldRecordSearchQuery(trimmed) {
+            history = history.recording(trimmed)
+        }
         onSearch(trimmed)
     }
 }

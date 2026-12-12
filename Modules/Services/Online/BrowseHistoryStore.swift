@@ -30,6 +30,7 @@ final class BrowseHistoryStore: ObservableObject {
     private init() { load() }
 
     func record(title: String, url: String) {
+        guard PrivacySettingsStore.shared.shouldRecordReadingHistory() else { return }
         guard let parsed = URL(string: url),
               let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https"
