@@ -664,7 +664,9 @@ struct BookSearchView: View {
 
         needsSearchResubmission = false
         submittedQuery = q
-        recentQueries = recentQueries.recording(q)
+        if PrivacySettingsStore.shared.shouldRecordSearchQuery(q) {
+            recentQueries = recentQueries.recording(q)
+        }
         aggregator.search(query: q, sources: sources)
     }
 
@@ -697,7 +699,9 @@ struct BookSearchView: View {
         case .othersOnly:
             // Nothing to ask of the sources; the list's empty state waits for the others.
             submittedQuery = trimmedQuery
-            recentQueries = recentQueries.recording(trimmedQuery)
+            if PrivacySettingsStore.shared.shouldRecordSearchQuery(trimmedQuery) {
+                recentQueries = recentQueries.recording(trimmedQuery)
+            }
         case .waitForSources:
             break
         }

@@ -86,6 +86,14 @@ struct BrowserSitesList: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button { onOpen(entry.url) } label: {
+                            Label(localized("在瀏覽器中開啟"), systemImage: "safari")
+                        }
+                        Button(role: .destructive) { history.remove(entry) } label: {
+                            Label(localized("從歷史紀錄移除"), systemImage: "trash")
+                        }
+                    }
                 }
                 .onDelete { offsets in
                     offsets.map { history.entries[$0] }.forEach(history.remove)

@@ -817,7 +817,19 @@ struct AudiobookDetailView: View {
             activePlayerBookId = transient.id
             // Listened to without being shelved, by a player that never enters the library:
             // only its name stays, for 搜索's 最近閱讀.
-            OffShelfReadRecords.record(title: transient.title, author: transient.author, coverUrl: displayCoverUrl)
+            if PrivacySettingsStore.shared.shouldRecordReadingHistory(
+                sourceURL: source.bookSourceUrl,
+                sourceGroup: source.bookSourceGroup,
+                title: transient.title,
+                author: transient.author
+            ) {
+                OffShelfReadRecords.record(
+                    title: transient.title,
+                    author: transient.author,
+                    coverUrl: displayCoverUrl,
+                    sourceKey: source.bookSourceUrl
+                )
+            }
             openingPlayer = false
             // This page is the book's page: the player's cover and 作品詳情 come back to it.
             if NowPlayingHub.shared.openAudiobookPlayer(

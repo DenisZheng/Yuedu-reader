@@ -119,8 +119,12 @@ final class ShelfProvider: CollectionBrowsing {
     }
 
     private func recentlyOpened(limit: Int, where included: (ReadingBook) -> Bool = \.isInContinueReading) -> [ReadingBook] {
-        Array(store.books
-            .compactMap { book in included(book) ? book.lastOpenedDate.map { (book, $0) } : nil }
+        let privacy = PrivacySettingsStore.shared
+        return Array(store.books
+            .compactMap { book -> (ReadingBook, Date)? in
+                guard included(book), !privacy.isWorkHidden(book) else { return nil }
+                return book.lastOpenedDate.map { (book, $0) }
+            }
             .sorted { $0.1 > $1.1 }
             .prefix(limit)
             .map(\.0))
@@ -130,13 +134,15 @@ final class ShelfProvider: CollectionBrowsing {
     /// recently, from the shelf and the WebDAV index, leaving out 繼續閱讀's copies. Empty when
     /// nothing has been opened.
     func related(limit: Int) async -> [CollectionEntry] {
+        let privacy = PrivacySettingsStore.shared
         let opened = recentlyOpened(limit: limit)
         guard let seed = opened.first.map({ SourceItemKey.copy($0.id) }) else { return [] }
         let started = SourcePerfTrace.now
         let index = await store.workIndex.current()
         let files = store.workIndex.indexedFiles
         // Read after the refresh, so a copy removed meanwhile is not offered.
-        let shelf = Dictionary(store.books.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let visibleBooks = store.books.filter { !privacy.isWorkHidden($0) }
+        let shelf = Dictionary(visibleBooks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let shown = Set(shelf.keys.map(SourceItemKey.copy)).union(files.keys)
         let continueReading = Set(opened.map { SourceItemKey.copy($0.id) })
         let picked = await Task.detached(priority: .userInitiated) {

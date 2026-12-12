@@ -15,6 +15,15 @@ struct OffShelfReadRecords: Equatable {
         let author: String
         let coverUrl: String
         let lastRead: Date
+        var sourceKey: String?
+
+        init(title: String, author: String, coverUrl: String, lastRead: Date, sourceKey: String? = nil) {
+            self.title = title
+            self.author = author
+            self.coverUrl = coverUrl
+            self.lastRead = lastRead
+            self.sourceKey = sourceKey
+        }
     }
 
     static let storageKey = "yd_off_shelf_read_records"
@@ -29,6 +38,12 @@ struct OffShelfReadRecords: Equatable {
 
     func recording(_ record: Record) -> OffShelfReadRecords {
         recording([record])
+    }
+
+    func removing(title: String, author: String) -> OffShelfReadRecords {
+        let target = Self.bookKey(title: title, author: author)
+        let filtered = records.filter { Self.bookKey(title: $0.title, author: $0.author) != target }
+        return OffShelfReadRecords(records: filtered)
     }
 
     private func recording(_ additions: [Record]) -> OffShelfReadRecords {
@@ -53,17 +68,28 @@ struct OffShelfReadRecords: Equatable {
         title: String,
         author: String,
         coverUrl: String,
+        sourceKey: String? = nil,
         at date: Date = Date(),
         defaults: UserDefaults = .standard
     ) {
-        record([Record(title: title, author: author, coverUrl: coverUrl, lastRead: date)], defaults: defaults)
+        record([Record(title: title, author: author, coverUrl: coverUrl, lastRead: date, sourceKey: sourceKey)], defaults: defaults)
+    }
+
+    static func remove(title: String, author: String, defaults: UserDefaults = .standard) {
+        guard let stored = defaults.string(forKey: storageKey).flatMap(OffShelfReadRecords.init(rawValue:)) else { return }
+        let updated = stored.removing(title: title, author: author)
+        if updated != stored { defaults.set(updated.rawValue, forKey: storageKey) }
+    }
+
+    static func clear(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: storageKey)
     }
 
     static func record(_ entries: [Record], defaults: UserDefaults) {
         let additions = entries.compactMap { item -> Record? in
             let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return nil }
-            return Record(title: title, author: item.author, coverUrl: item.coverUrl, lastRead: item.lastRead)
+            return Record(title: title, author: item.author, coverUrl: item.coverUrl, lastRead: item.lastRead, sourceKey: item.sourceKey)
         }
         guard !additions.isEmpty else { return }
         let stored = defaults.string(forKey: storageKey).flatMap(OffShelfReadRecords.init(rawValue:))

@@ -17,6 +17,7 @@ struct SearchIdleContent<Hint: View>: View {
     @AppStorage(RecentSearchQueries.storageKey) private var recentQueries = RecentSearchQueries()
     @AppStorage(RecentReadingSelection.clearedAtStorageKey) private var readingClearedAt: Double = 0
     @AppStorage(OffShelfReadRecords.storageKey) private var offShelfReads = OffShelfReadRecords()
+    private var privacy = PrivacySettingsStore.shared
 
     init(
         isQueryEmpty: Bool,
@@ -31,21 +32,50 @@ struct SearchIdleContent<Hint: View>: View {
     }
 
     var body: some View {
+        let _ = privacy.revision
         if isQueryEmpty {
-            let books = RecentReadingSelection.entries(
-                shelf: bookStore.books,
-                records: offShelfReads.records,
-                clearedAt: RecentReadingSelection.clearedAt(storedValue: readingClearedAt)
-            )
-            if recentQueries.queries.isEmpty, books.isEmpty {
+            let queries = privacy.showRecentSearches
+                ? recentQueries.visibleQueries(hiding: privacy.hiddenSearchQueryKeySet)
+                : []
+            let books: [RecentReadingSelection.Entry] = privacy.showRecentReading
+                ? RecentReadingSelection.entries(
+                    shelf: bookStore.books,
+                    records: offShelfReads.records,
+                    clearedAt: RecentReadingSelection.clearedAt(storedValue: readingClearedAt),
+                    hiddenWorkKeys: privacy.hiddenWorkKeySet.union(privacy.privacyModeHiddenWorkKeys),
+                    dismissedAt: privacy.settings.dismissedRecentReadingAt,
+                    excludedShelfBookIDs: Set(bookStore.books.compactMap { privacy.isBookFromPrivateSource($0) ? $0.id : nil }),
+                    excludedSourceKeys: privacy.privateBookSourceURLSet
+                )
+                : []
+            if queries.isEmpty, books.isEmpty {
                 hint
             } else {
                 SearchRecentsList(
-                    queries: recentQueries.queries,
+                    queries: queries,
                     books: books,
                     onSearch: onSearch,
+                    onRemoveQuery: { query in
+                        recentQueries = recentQueries.removing(query)
+                    },
+                    onHideQuery: { query in
+                        recentQueries = recentQueries.removing(query)
+                        privacy.hideSearchQuery(query)
+                    },
                     onClearQueries: { recentQueries = RecentSearchQueries() },
                     onOpenBook: onOpenBook,
+                    onRemoveBook: { entry in
+                        switch entry {
+                        case .shelf(let book):
+                            privacy.dismissRecentWork(title: book.title, author: book.author)
+                        case .record(let record):
+                            offShelfReads = offShelfReads.removing(title: record.title, author: record.author)
+                        }
+                    },
+                    onHideBook: { entry in
+                        privacy.hideWork(title: entry.title, author: entry.author)
+                        offShelfReads = offShelfReads.removing(title: entry.title, author: entry.author)
+                    },
                     onClearBooks: { readingClearedAt = Date().timeIntervalSinceReferenceDate }
                 )
             }
@@ -66,8 +96,12 @@ private struct SearchRecentsList: View {
     let queries: [String]
     let books: [RecentReadingSelection.Entry]
     let onSearch: (String) -> Void
+    let onRemoveQuery: (String) -> Void
+    let onHideQuery: (String) -> Void
     let onClearQueries: () -> Void
     let onOpenBook: (ReadingBook) -> Void
+    let onRemoveBook: (RecentReadingSelection.Entry) -> Void
+    let onHideBook: (RecentReadingSelection.Entry) -> Void
     let onClearBooks: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -96,6 +130,30 @@ private struct SearchRecentsList: View {
                     .accessibilityHint(localized("搜索"))
                     .searchRecentsRow()
                     .listRowSeparator(query == queries.last ? .hidden : .visible, edges: .bottom)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            onRemoveQuery(query)
+                        } label: {
+                            Label(localized("移除"), systemImage: "trash")
+                        }
+                    }
+                    .contextMenu {
+                        Button {
+                            searchAgain(query)
+                        } label: {
+                            Label(localized("重新搜尋"), systemImage: "magnifyingglass")
+                        }
+                        Button {
+                            onRemoveQuery(query)
+                        } label: {
+                            Label(localized("從歷史紀錄移除"), systemImage: "minus.circle")
+                        }
+                        Button {
+                            onHideQuery(query)
+                        } label: {
+                            Label(localized("不再顯示此搜尋詞"), systemImage: "eye.slash")
+                        }
+                    }
                 }
             }
 
@@ -112,6 +170,30 @@ private struct SearchRecentsList: View {
                     bookRow(entry)
                         .searchRecentsRow()
                         .listRowSeparator(entry.id == books.last?.id ? .hidden : .visible, edges: .bottom)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                onRemoveBook(entry)
+                            } label: {
+                                Label(localized("移除"), systemImage: "minus.circle")
+                            }
+                        }
+                        .contextMenu {
+                            Button {
+                                reopen(entry)
+                            } label: {
+                                Label(localized("重新開啟"), systemImage: "arrow.up.forward.app")
+                            }
+                            Button {
+                                onRemoveBook(entry)
+                            } label: {
+                                Label(localized("從歷史紀錄移除"), systemImage: "minus.circle")
+                            }
+                            Button {
+                                onHideBook(entry)
+                            } label: {
+                                Label(localized("始終隱藏此作品"), systemImage: "eye.slash")
+                            }
+                        }
                 }
             }
         }
@@ -119,6 +201,15 @@ private struct SearchRecentsList: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.immediately)
         .softScrollEdges()
+    }
+
+    private func reopen(_ entry: RecentReadingSelection.Entry) {
+        switch entry {
+        case .shelf(let book):
+            onOpenBook(book)
+        case .record(let record):
+            searchAgain(record.title)
+        }
     }
 
     @ViewBuilder
@@ -235,8 +326,12 @@ private extension View {
         queries: ["紅樓夢", "三體"],
         books: [],
         onSearch: { _ in },
+        onRemoveQuery: { _ in },
+        onHideQuery: { _ in },
         onClearQueries: {},
         onOpenBook: { _ in },
+        onRemoveBook: { _ in },
+        onHideBook: { _ in },
         onClearBooks: {}
     )
 }

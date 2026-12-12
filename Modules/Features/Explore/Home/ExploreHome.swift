@@ -251,6 +251,9 @@ private struct ExploreHomeRoot: View {
             guard sourceStore.isLoaded else { return }
             exploreSources = DiscoverViewModel.exploreSources(in: library)
         }
+        .onChange(of: PrivacySettingsStore.shared.revision) { _, _ in
+            model.reloadLocal()
+        }
     }
 
     // MARK: 全部
@@ -668,6 +671,10 @@ struct HomeRowHost: View {
         return HomeBookActions(
             removeFromContinueReading: isContinueReading ? { book in
                 store.removeFromContinueReading(bookId: book.id)
+                model.reloadLocal()
+            } : nil,
+            hideWork: isContinueReading ? { book in
+                PrivacySettingsStore.shared.hideWork(title: book.title, author: book.author)
                 model.reloadLocal()
             } : nil,
             markFinished: { book in

@@ -1131,11 +1131,23 @@ class BookStore: @MainActor ObservableObject, BookProvider {
 
     func updateLastOpened(bookId: UUID) {
         guard let idx = records.firstIndex(where: { $0.id == bookId }) else { return }
-        records[idx].lastOpenedDate = Date()
+        let privacy = PrivacySettingsStore.shared
+        let book = records[idx]
+        privacy.noteWorkOpened(title: book.title, author: book.author)
+        let shouldTrack = privacy.shouldRecordReadingHistory(
+            sourceURL: book.source,
+            title: book.title,
+            author: book.author
+        ) && !privacy.isBookFromPrivateSource(book)
+        if shouldTrack {
+            records[idx].lastOpenedDate = Date()
+        }
         // Opening the book counts as acknowledging any new chapters.
         records[idx].hasNewChapterUpdate = false
         saveMeta()
-        readingGenres?.bookOpened(records[idx], metadata: importedMetadata, sources: .shared)
+        if shouldTrack {
+            readingGenres?.bookOpened(records[idx], metadata: importedMetadata, sources: .shared)
+        }
     }
 
     /// 從繼續閱讀移除 (unified library 5d-3c): out of 繼續閱讀 until the book is opened again.
@@ -1620,9 +1632,22 @@ class BookStore: @MainActor ObservableObject, BookProvider {
 
     private func recordOffShelfReads(_ books: [ReadingBook]) {
         guard let offShelfReadRecordsDefaults else { return }
+        let privacy = PrivacySettingsStore.shared
         let entries = books.compactMap { book -> OffShelfReadRecords.Record? in
             guard let lastRead = book.lastOpenedDate else { return nil }
-            return .init(title: book.title, author: book.author, coverUrl: book.coverUrl ?? "", lastRead: lastRead)
+            guard privacy.shouldRecordReadingHistory(
+                sourceURL: book.source,
+                title: book.title,
+                author: book.author
+            ), !privacy.isBookFromPrivateSource(book) else { return nil }
+            let sourceKey = (book.isOnline && book.source != "local" && !book.source.isEmpty) ? book.source : nil
+            return .init(
+                title: book.title,
+                author: book.author,
+                coverUrl: book.coverUrl ?? "",
+                lastRead: lastRead,
+                sourceKey: sourceKey
+            )
         }
         OffShelfReadRecords.record(entries, defaults: offShelfReadRecordsDefaults)
     }

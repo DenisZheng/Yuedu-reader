@@ -30,6 +30,21 @@ struct RecentSearchQueries: Equatable {
     func removing(atOffsets offsets: IndexSet) -> RecentSearchQueries {
         RecentSearchQueries(queries: queries.enumerated().filter { !offsets.contains($0.offset) }.map(\.element))
     }
+
+    /// 按大小写与全半角无关规则移除单条搜索词。
+    func removing(_ query: String) -> RecentSearchQueries {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return self }
+        let filtered = queries.filter {
+            $0.compare(trimmed, options: [.caseInsensitive, .widthInsensitive]) != .orderedSame
+        }
+        return RecentSearchQueries(queries: filtered)
+    }
+
+    func visibleQueries(hiding hiddenKeys: Set<String>) -> [String] {
+        guard !hiddenKeys.isEmpty else { return queries }
+        return queries.filter { !hiddenKeys.contains(PrivacySettingsStore.canonicalQueryKey($0)) }
+    }
 }
 
 extension RecentSearchQueries: RawRepresentable {
@@ -82,23 +97,53 @@ enum RecentReadingSelection {
                 "record:" + OffShelfReadRecords.bookKey(title: record.title, author: record.author)
             }
         }
+        var title: String {
+            switch self {
+            case .shelf(let book): book.title
+            case .record(let record): record.title
+            }
+        }
+
+        var author: String {
+            switch self {
+            case .shelf(let book): book.author
+            case .record(let record): record.author
+            }
+        }
+
+        var workKey: String {
+            OffShelfReadRecords.bookKey(title: title, author: author)
+        }
     }
 
     static func entries(
         shelf: [ReadingBook],
         records: [OffShelfReadRecords.Record],
         clearedAt: Date?,
+        hiddenWorkKeys: Set<String> = [],
+        dismissedAt: [String: Date] = [:],
+        excludedShelfBookIDs: Set<UUID> = [],
+        excludedSourceKeys: Set<String> = [],
         limit: Int = limit
     ) -> [Entry] {
         let shelfKeys = Set(shelf.map { OffShelfReadRecords.bookKey(title: $0.title, author: $0.author) })
         let opened = shelf.compactMap { book -> (entry: Entry, date: Date)? in
-            book.lastOpenedDate.map { (.shelf(book), $0) }
+            guard !excludedShelfBookIDs.contains(book.id) else { return nil }
+            return book.lastOpenedDate.map { (.shelf(book), $0) }
         }
         let offShelf = records
-            .filter { !shelfKeys.contains(OffShelfReadRecords.bookKey(title: $0.title, author: $0.author)) }
+            .filter {
+                !shelfKeys.contains(OffShelfReadRecords.bookKey(title: $0.title, author: $0.author))
+                    && ($0.sourceKey.map { !excludedSourceKeys.contains($0) } ?? true)
+            }
             .map { (entry: Entry.record($0), date: $0.lastRead) }
         return (opened + offShelf)
-            .filter { candidate in clearedAt.map { candidate.date > $0 } ?? true }
+            .filter { candidate in
+                let key = candidate.entry.workKey
+                if hiddenWorkKeys.contains(key) { return false }
+                if let dismissed = dismissedAt[key], candidate.date <= dismissed { return false }
+                return clearedAt.map { candidate.date > $0 } ?? true
+            }
             .sorted { $0.date > $1.date }
             .prefix(limit)
             .map(\.entry)

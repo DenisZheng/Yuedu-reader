@@ -4837,3 +4837,9 @@
 "昨天" = "Yesterday";
 "昨天 %@" = "Yesterday %@";
 "收錄於 %@" = "Fetched %@";
+
+/* Privacy & History Management */
+"重新開啟" = "Open Again";
+"從歷史紀錄移除" = "Remove from History";
+"始終隱藏此作品" = "Always Hide This Work";
+"不再顯示此搜尋詞" = "Never Show This Search Term";

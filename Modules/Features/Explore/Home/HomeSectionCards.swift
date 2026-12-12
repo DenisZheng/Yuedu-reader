@@ -708,6 +708,8 @@ struct HomeFeaturedCard: View {
 struct HomeBookActions {
     /// 從繼續閱讀移除; nil outside 繼續閱讀.
     var removeFromContinueReading: ((ReadingBook) -> Void)?
+    /// 始終隱藏此作品：不在歷史與繼續閱讀顯示，但保留書架與進度。
+    var hideWork: ((ReadingBook) -> Void)?
     let markFinished: (ReadingBook) -> Void
 }
 
@@ -726,6 +728,10 @@ struct HomeCardMenuItem: Identifiable {
         if let remove = actions.removeFromContinueReading {
             items.append(HomeCardMenuItem(id: "removeFromContinueReading", title: localized("從繼續閱讀移除"),
                                           symbol: "minus.circle", perform: { remove(book) }))
+        }
+        if let hide = actions.hideWork {
+            items.append(HomeCardMenuItem(id: "hideWork", title: localized("始終隱藏此作品"),
+                                          symbol: "eye.slash", perform: { hide(book) }))
         }
         if book.currentPosition < 0.99 {
             items.append(HomeCardMenuItem(id: "markFinished", title: localized("標記為已讀完"),
