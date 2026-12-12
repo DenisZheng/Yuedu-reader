@@ -83,6 +83,79 @@ final class RSSSourceHomeUITests: XCTestCase {
         app.terminate()
     }
 
+    @MainActor func testTreeSearchOpensSourceInCollapsedFolder() throws {
+        let directory = try fixture()
+        defer { do { try FileManager.default.removeItem(at: directory) } catch { XCTFail("测试目录清理失败") } }
+        let file = directory.appendingPathComponent("rss_sources.json")
+        var sources = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+        sources[1]["enabled"] = true // 只打开合成的静态启动页。
+        try JSONSerialization.data(withJSONObject: sources).write(to: file)
+        let app = launch(directory, extra: ["-rss_source_home_grid", "NO", "-rss_main_feed_local_expanded", "YES",
+                                            "-rss_main_feed_hide_read_feeds", "NO"])
+        defer { app.terminate() }
+        XCTAssertTrue(app.rootTab("訂閱").waitForExistence(timeout: 25))
+        app.rootTab("訂閱").tap()
+        let match = app.buttons["rss.source.b"].firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: 10))
+        app.buttons["Media"].firstMatch.tap()
+        XCTAssertTrue(match.waitForNonExistence(timeout: 5))
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("eta")
+        XCTAssertTrue(match.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["rss.source.a"].exists)
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3))
+        XCTAssertTrue(app.buttons["Media"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(match.exists, "清空搜索不能展开用户折叠的分类")
+        search.typeText("beta")
+        XCTAssertTrue(match.waitForExistence(timeout: 5))
+        match.tap()
+        XCTAssertTrue(app.webViews.staticTexts["Generated fixture page"].firstMatch.waitForExistence(timeout: 12))
+    }
+
+    @MainActor func testGridSearchAcrossHundredsOfSourcesRestoresGroup() throws {
+        let directory = try fixture()
+        defer { do { try FileManager.default.removeItem(at: directory) } catch { XCTFail("测试目录清理失败") } }
+        let file = directory.appendingPathComponent("rss_sources.json")
+        var sources = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+        let seed = sources[2]
+        for index in 0..<300 {
+            sources.append(seed.merging(["id": "item-\(index)", "name": "Channel \(index)", "sortOrder": index + 3,
+                                         "url": "http://127.0.0.1:9/item-\(index)"]) { _, new in new })
+        }
+        try JSONSerialization.data(withJSONObject: sources).write(to: file)
+        let app = launch(directory, extra: ["-rss_source_home_grid", "YES", "-rss_main_feed_hide_read_feeds", "NO"])
+        defer { app.terminate() }
+        XCTAssertTrue(app.rootTab("訂閱").waitForExistence(timeout: 25))
+        app.rootTab("訂閱").tap()
+        let picker = app.buttons["rss.sourceGroup"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        picker.tap()
+        app.buttons["News"].firstMatch.tap()
+        let a = app.buttons["rss.source.a"].firstMatch
+        let b = app.buttons["rss.source.b"].firstMatch
+        XCTAssertTrue(a.waitForExistence(timeout: 5))
+        XCTAssertTrue(b.waitForNonExistence(timeout: 5))
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("299")
+        let last = app.buttons["rss.source.item-299"].firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 5) && last.isHittable)
+        XCTAssertFalse(a.exists || picker.exists)
+        search.typeText("z")
+        XCTAssertTrue(app.staticTexts["沒有「299z」的結果"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(last.exists)
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4) + "media")
+        XCTAssertTrue(b.waitForExistence(timeout: 5), "按分类名也能找到其他分类下的订阅源")
+        XCTAssertFalse(a.exists)
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 5))
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        XCTAssertTrue(a.waitForExistence(timeout: 5))
+        XCTAssertFalse(b.exists, "清空后应恢复原来的 News 分类")
+    }
+
     @MainActor func testAccessibleGridReachesLastSource() throws {
         let directory = try fixture()
         defer { do { try FileManager.default.removeItem(at: directory) } catch { XCTFail("测试目录清理失败") } }
@@ -156,10 +229,18 @@ final class RSSSourceHomeUITests: XCTestCase {
         }
 
         let target = app.buttons["rss.source.return-\(targetIndex)"].firstMatch
-        for _ in 0..<14 where !target.exists || !target.isHittable { scroll.swipeUp(velocity: .slow) }
+        // 只露出图标上沿也算可点击。先把整行滚到标签栏上方，避免原生导航栏返回时
+        // 重新展开一行就遮住目标。iPad 的标签栏可能在顶部。
+        let tab = app.rootTab("訂閱").frame
+        let bottom = tab.midY > app.frame.midY ? tab.minY : app.frame.maxY
+        for _ in 0..<14 {
+            if target.exists, target.isHittable, target.frame.maxY <= bottom { break }
+            scroll.swipeUp(velocity: .slow)
+        }
         XCTAssertTrue(target.exists && target.isHittable, "测试必须从首页中间点开来源")
         XCTAssertFalse(first.exists && first.isHittable, "点开之前必须已离开首页顶端")
         let before = target.frame
+        XCTAssertLessThanOrEqual(before.maxY, bottom, "点开前不能被底部标签栏遮住")
         target.tap()
         XCTAssertTrue(app.webViews.staticTexts["Opened return fixture"].firstMatch.waitForExistence(timeout: 12))
         app.buttons["rss.web.close"].tap()

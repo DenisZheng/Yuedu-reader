@@ -60,7 +60,7 @@ struct BookSourceImportConfirmSheet: View {
         switch handler.phase {
         case .idle:
             EmptyView()
-        case .confirming(let sourceURL):
+        case .confirming(let sourceURL, _):
             confirmingView(sourceURL: sourceURL)
         case .importing:
             importingView

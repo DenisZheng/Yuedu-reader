@@ -42,8 +42,9 @@ struct RSSListView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage(RSSSourceBrowse.layoutKey) private var showsSourceGrid = false
     @State private var selectedGroup = RSSSourceBrowse.allGroups
-    @State private var gridSources: [RSSSource] = []
-    @State private var appliedGridKey: RSSGridRefreshKey?
+    @State private var sourceQuery = ""
+    @State private var browseSources: [RSSSource] = []
+    @State private var appliedBrowseKey: RSSSourceBrowseKey?
     @State private var showManagement = false
 
     init(isTabRoot: Bool = false, store: RSSStore = .shared) {
@@ -102,12 +103,14 @@ struct RSSListView: View {
         visibleSources(store.rootSources())
     }
 
+    private var browseKey: RSSSourceBrowseKey? {
+        RSSSourceBrowseKey(store: store, grid: showsSourceGrid, group: selectedGroup,
+                           hideRead: hideReadFeeds, query: sourceQuery)
+    }
+
     /// RSS訂閱Tab根頁；其他推入入口仍使用inline標題。
     var body: some View {
-        let gridKey = showsSourceGrid ? RSSGridRefreshKey(
-            revision: hideReadFeeds ? store.sourceBrowseRevision : store.configurationRevision,
-            group: selectedGroup, hideRead: hideReadFeeds
-        ) : nil
+        let key = browseKey
         Group {
             ZStack {
                 PageBackgroundView(scope: .rss)
@@ -115,24 +118,30 @@ struct RSSListView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        smartFeedsSection
-                        if showsSourceGrid {
-                            sourceGridSection
+                        if key?.isSearching != true { smartFeedsSection }
+                        if let key {
+                            sourceBrowseSection(key)
                         } else {
                             localFeedsSection
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
                     .padding(.bottom, 36)
                     .modifier(RSSRootScrollAnchor(enabled: isTabRoot))
                 }
-                .softScrollEdges()
+                .rootTabSearchScrollEdges()
+                .scrollDismissesKeyboard(.immediately)
                 .scrollIndicators(.visible)
                 .modifier(RSSHomeSwipeActionsContainer())
             }
             .modifier(RSSListTitle(isTabRoot: isTabRoot))
             .pageBackgroundToolbar(for: .rss)
+            .searchable(text: $sourceQuery, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: localized("搜尋訂閱源"))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
             .toolbar {
                 // Two separate glass pills. A ToolbarSpacer (iOS 26+) breaks the
                 // auto-merge so the add (+) and options (…) menus sit in their own
@@ -324,7 +333,8 @@ struct RSSListView: View {
             }
             .fileExporter(
                 isPresented: $showOPMLExporter,
-                document: RSSOPMLDocument(sources: store.sources.sorted(by: { $0.sortOrder < $1.sortOrder })),
+                // 导出文档在初始化时就会编码全部源，不能在每次输入搜索词时构建。
+                document: showOPMLExporter ? RSSOPMLDocument(sources: store.sources.sorted(by: { $0.sortOrder < $1.sortOrder })) : nil,
                 contentType: RSSOPMLDocument.exportContentType,
                 defaultFilename: "yuedu-rss.opml"
             ) { reportExportResult($0, format: .opml) }
@@ -335,7 +345,7 @@ struct RSSListView: View {
             )
             .fileExporter(
                 isPresented: $showJSONExporter,
-                document: RSSJSONDocument(sources: store.sources.sorted(by: { $0.sortOrder < $1.sortOrder })),
+                document: showJSONExporter ? RSSJSONDocument(sources: store.sources.sorted(by: { $0.sortOrder < $1.sortOrder })) : nil,
                 contentType: .json,
                 defaultFilename: "yuedu-rss-legado.json"
             ) { reportExportResult($0, format: .legadoJSON) }
@@ -362,18 +372,16 @@ struct RSSListView: View {
             } message: { target in
                 Text(target.message)
             }
-            .task(id: gridKey) {
-                guard let gridKey, gridKey != appliedGridKey else { return }
-                let sources = store.sources
-                let groups = store.orderedFolders()
-                let unread = gridKey.hideRead ? Set(sources.filter { store.unreadCount(for: $0.id) > 0 }.map(\.id)) : nil
-                let group = gridKey.group
+            .task(id: key) {
+                guard let key, key != appliedBrowseKey else { return }
+                let sources = store.sources, groups = store.folders
+                let unread = key.hideRead ? Set(sources.filter { store.unreadCount(for: $0.id) > 0 }.map(\.id)) : nil
                 let result = await Task.detached(priority: .userInitiated) {
-                    RSSSourceBrowse.sources(sources, folders: groups, group: group, unreadIDs: unread)
+                    RSSSourceBrowse.sources(sources, folders: groups, group: key.group, query: key.query, unreadIDs: unread)
                 }.value
-                guard !Task.isCancelled else { return }
-                gridSources = result
-                appliedGridKey = gridKey
+                guard !Task.isCancelled, key == browseKey else { return }
+                browseSources = result
+                appliedBrowseKey = key
             }
             .task { await backfillMissingSourceMetadata() }
             .onChange(of: store.folders) { _, _ in
@@ -385,24 +393,39 @@ struct RSSListView: View {
         }
     }
 
-    private var sourceGridSection: some View {
+    private func sourceBrowseSection(_ key: RSSSourceBrowseKey) -> some View {
         VStack(alignment: .leading, spacing: DSSpacing.md) {
-            RSSSourceGroupPicker(folders: folders, selection: $selectedGroup)
-            // 同一筛选条件下保留已显示的方格。导航返回或已读变化不应把滚动内容换成进度圈。
-            if appliedGridKey?.group != selectedGroup || appliedGridKey?.hideRead != hideReadFeeds {
+            if !key.isSearching {
+                RSSSourceGroupPicker(folders: folders, selection: $selectedGroup)
+            }
+            if !key.canDisplay(appliedBrowseKey) {
                 ProgressView().accessibilityLabel(localized("載入中…"))
-            } else if gridSources.isEmpty {
-                ContentUnavailableView(localized(hideReadFeeds && !store.sources.isEmpty ? "沒有未讀訂閱" : "沒有訂閱源"),
-                                       systemImage: "newspaper")
-            } else {
+                    .frame(maxWidth: .infinity)
+            } else if browseSources.isEmpty {
+                if key.isSearching {
+                    UnavailableSearchView(text: key.query)
+                } else {
+                    ContentUnavailableView(localized(hideReadFeeds && !store.sources.isEmpty ? "沒有未讀訂閱" : "沒有訂閱源"),
+                                           systemImage: "newspaper")
+                }
+            } else if showsSourceGrid {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize
                     ? DSLayout.rssSourceGridAccessibleWidth : DSLayout.rssSourceGridMinimumWidth), alignment: .top)],
                           alignment: .leading, spacing: DSSpacing.lg) {
-                    ForEach(gridSources) { source in
+                    ForEach(browseSources) { source in
                         sourceRow(source, indent: 0, grid: true)
                     }
                 }
                 .accessibilityIdentifier("rss.sourceGrid")
+            } else {
+                RSSHomeCard {
+                    LazyVStack(spacing: 0) {
+                        ForEach(browseSources) { source in
+                            sourceRow(source, indent: 0)
+                                .overlay(alignment: .bottom) { RSSHomeDivider() }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1842,7 +1865,7 @@ private struct RSSRootScrollAnchor: ViewModifier {
     }
 }
 
-#Preview("訂閱 tab root") {
+#Preview("訂閱首頁與訂閱源搜尋") {
     RSSTabRoot()
 }
 

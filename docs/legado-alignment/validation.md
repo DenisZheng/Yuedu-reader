@@ -2245,3 +2245,53 @@ bash scripts/xctest.sh -t 600 -l "$LOGDIR/green.log" -- \
 按用户授权仅提交本批规则导入、换源、WebDAV 恢复预览、有声书中断修复及对应测试和文档；不合并、不推送。工作区另有的 3.0.4（9）版号修改、原始源包、本地日志和其他无关文件不纳入。
 
 在同一隔离 iOS 27.2 模拟器、Xcode 27.2 与 `Reader-Fork-Dev` 下执行 `bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile`，通过 `-only-testing` 选上一节四套核心测试、`ChapterAlignmentTests`、`ShelfVersionSwitchTests`、`WebDAVVersionedBackupTests`、`RSSWebDAVBackupTests`，以及本批五项有声书中断和输出切换用例。`.artifacts/legado-ios-commit.60Uasx/regression.log` 实际输出 `Test run with 101 tests in 9 suites passed after 14.717 seconds` 和 `** TEST SUCCEEDED **`。文件选择器 UI 未重复运行；复核上一节 UI 日志和 14 个受测文件指纹一致。`ruby scripts/check_localizations.rb` 验证五语 4415 键；五份相关 Markdown 的 UTF-8／LF、围栏和本地链接核对通过。未跑全量、最低 iOS 17、真机或真实 WebDAV；不改变发布状态与前述回退方式。
+
+## 网页一键导入大型书源合集（2026-12-12）
+
+YCK 1365 网页按钮使用 `yuedu://booksource/importOnline`。当次抓取的 JSON 为 8,547,136 字节、854 项，SHA-256 `50c65282d91d2f55e66116c38fe325982a75d013f117f5a3fb1987c86b2d570f`。Android 的 `ImportBookSourceViewModel.importSourceUrl` 读取解压后的书源数据；iOS 设置中的网络导入也直接解析书源。只有统一深链入口在分类前就对书源套用了 RSS 单包 8 MiB 上限。
+
+- Xcode 27.2、iOS 27.2 iPhone 模拟器。临时用例 `ReviewImportRegressionTests/compareLocalPackRoutes()` 通过本机 HTTP 回放同一原包，分别调用 `BookSourceAddFlow.importFromNetwork` 和 `BookSourceDeepLinkHandler.handle` → `confirm`。修前 `settings=854 button=0 sizeFailure=true`；下载器记录 `8547136 > 8388608`。修后 `settings=854 button=854 sizeFailure=false requests=2`。用原始公网链接调用按钮处理器得到 `PACK_PUBLIC button=854 sameKeys=true notSaved=true`，与设置入口的书源地址及顺序一致。原包、临时用例及日志不进入版本库。
+- 书源及自动识别链接的首包下载限 32 MiB，仍由有界下载器处理。明确 RSS 及其他未识别路径保留原上限；实际分类为 RSS 后仍先检查 8 MiB，再预览或展开。常规用例以 JSON 尾随空格构造 8 MiB 和多 1 字节的输入，验证书源预览、误标 RSS 拒绝、每次仅一请求和未确认不写库。
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  -only-testing:'yuedu appTests/ReviewImportRegressionTests' \
+  -only-testing:'yuedu appTests/BookSourceImportDeepLinkTests' \
+  -only-testing:'yuedu appTests/RSSImportServiceTests/recursiveLimits()' \
+  -only-testing:'yuedu appTests/RSSImportServiceTests/boundedDownload()' \
+  -only-testing:'yuedu appTests/BookSourceLoginTests/parseWebImportSourceURL()' \
+  -only-testing:'yuedu appTests/BookSourceLoginTests/parseLegadoImportDeepLink()'
+```
+
+最终 `Test run with 20 tests in 4 suites passed`、`** TEST SUCCEEDED **`；`ruby scripts/check_localizations.rb` 输出 `Localization OK: Resources/*.lproj/Localizable.strings (5 files, 4415 keys)`。未做网页实际触控、真机或 iOS 17 验证，未保存或执行合集中的书源，未运行 Android。回退只需撤回深链处理器、确认页对应的状态匹配及配套测试，无数据迁移。
+
+## 订阅 Tab 本地搜索订阅源（2026-12-12）
+
+[订阅首页](../../Modules/Features/RSS/RSSListView.swift)的树状列表和方格共用原生搜索框。复用[源管理的匹配规则](../../Modules/Features/RSS/RSSSourceBrowse.swift)，按名称或分类名在本地查找，不提交源内文章搜索。输入时忽略折叠、所选分类和隐藏已读，清空后沿用原设置。匹配和排序在后台执行，旧关键词或旧配置的结果不能覆盖新结果。仅在导出时构建导出文档，避免每次输入都编码全库。
+
+- [首页 UI 测试](../../Tests/iOS-UI/RSSSourceHomeUITests.swift)：用隔离目录里的 303 个合成源，选中 News 后仍能查到最后一个未分类源，追加字符显示无结果；改搜 `media` 找到 Media 分类下的 Beta，清空恢复 News。树状模式折叠 Media 后搜 `eta`，清空仍折叠，再搜 `beta` 并点开，验证 WebKit 实际显示合成启动页。没有使用用户的订阅库。
+- 首轮两项搜索通过，但方格返回用例失败。录屏显示点开时图标下半部已被底栏遮住，返回时原生导航栏展开 54 点，列表没有回顶。用例改为先确认同一来源完整滚到底栏上方，再点击；保留返回后可点、位移不超过一行及没有回顶的断言。没有改 App 的导航栏行为。
+
+Xcode 27.2（27B52），iOS 27.2 模拟器，串行运行：
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+home='yuedu appUITests/RSSSourceHomeUITests'
+search=("-only-testing:$home/testTreeSearchOpensSourceInCollapsedFolder" \
+        "-only-testing:$home/testGridSearchAcrossHundredsOfSourcesRestoresGroup")
+bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  -only-testing:'yuedu appTests/RSSSourceBrowseTests' \
+  -only-testing:'yuedu appTests/RSSExportTests/successfulJSONExportKeepsSources()' \
+  -only-testing:'yuedu appTests/RSSExportTests/opmlExportUsesOPMLType()' "${search[@]}" \
+  "-only-testing:$home/testGridReturnsToSameScrollPosition" \
+  "-only-testing:$home/testPartiallyCollapsedTreeReturnsToSameScrollPosition" \
+  "-only-testing:$home/testExpandedTreeReturnsToSameScrollPosition"
+YUEDU_DEST="$(bash scripts/sim.sh dest 'iPad mini')" bash scripts/xctest.sh -- \
+  -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile "${search[@]}" \
+  "-only-testing:$home/testAccessibleGridReachesLastSource"
+```
+
+iPhone 18 Pro Max：`Test run with 6 tests in 2 suites passed`、`Executed 5 tests, with 0 failures`。iPad mini（A20 Pro）：两项搜索和深色大字方格共 `Executed 3 tests, with 0 failures`。两次均为 `** TEST SUCCEEDED **`。复用五语文案，`ruby scripts/check_localizations.rb` 输出 `Localization OK: Resources/*.lproj/Localizable.strings (5 files, 4415 keys)`。未验真机、iOS 17、人工 VoiceOver 或系统文件保存操作。回退只需撤回首页搜索、筛选条件及配套测试，无存储或数据迁移。

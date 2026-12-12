@@ -54,7 +54,11 @@ struct ReviewImportRegressionTests {
                 let handler = BookSourceDeepLinkHandler(bookStore: books, rssStore: rss, fetch: { _, maximum in
                     let onMain = { Thread.isMainThread }()
                     #expect(!onMain)
-                    #expect(maximum == 8 * 1024 * 1024)
+                    if kind == "rssSource" {
+                        #expect(maximum == 8 * 1024 * 1024)
+                    } else {
+                        #expect(maximum == 32 * 1024 * 1024)
+                    }
                     return data
                 })
                 handler.handle(url: try #require(URL(string: "\(scheme)://import/\(kind)?src=https://fixture.invalid/rss.json")))
@@ -65,6 +69,52 @@ struct ReviewImportRegressionTests {
                 #expect(handler.coordinator.pending == nil)
                 handler.cancel()
             }
+        }
+        #expect(books.sources.isEmpty && rss.sources.isEmpty)
+    }
+
+    @Test("网页一键导入大书源包只下载一次，误标为书源的 RSS 仍受单包限制")
+    @MainActor func largeBookSourceFromBrowser() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { do { try FileManager.default.removeItem(at: directory) } catch { Issue.record(error) } }
+        let books = BookSourceStore(directory: directory.appendingPathComponent("books"))
+        await books.waitUntilLoaded()
+        let rss = RSSStore(storageDirectory: directory.appendingPathComponent("rss"))
+        let limit = RSSImportService.Limits().bytesPerDocument
+        let server = try LoopbackPageServer { path in
+            // 同一个书源只增加 JSON 尾随空格，不依赖公网或真实源脚本。
+            let json = path == "/rss.json"
+                ? #"[{"sourceUrl":"https://fixture.invalid/feed","sourceName":"订阅"}]"#
+                : #"[{"bookSourceUrl":"https://fixture.invalid/book","bookSourceName":"书源"}]"#
+            var data = Data(json.utf8)
+            let size = path == "/at.json" ? limit : limit + 1
+            data.append(Data(repeating: 0x20, count: size - data.count))
+            return .answer(status: 200, headers: ["Content-Type": "application/json"], body: data)
+        }
+        let base = try await server.start()
+        defer { server.stop() }
+        let handler = BookSourceDeepLinkHandler(bookStore: books, rssStore: rss)
+        let legacy = "yuedu://booksource/importOnline"
+        let cases: [(String, String, BookSourceDeepLinkHandler.Phase)] = [
+            (legacy, "at.json", .reviewing),
+            (legacy, "over.json", .reviewing),
+            ("legado://import/bookSource", "over.json", .reviewing),
+            ("yuedu://import/bookSourceUrl", "over.json", .reviewing),
+            ("readerfork-dev://import/auto", "over.json", .reviewing),
+            (legacy, "rss.json", .failed(message: RSSImportService.Issue.responseTooLarge.message)),
+            ("legado://import/rssSource", "rss.json", .failed(message: RSSImportService.Issue.responseTooLarge.message))
+        ]
+        for (route, path, expected) in cases {
+            let requests = server.requests(startingWith: "/")
+            let address = base.appendingPathComponent(path)
+            handler.handle(url: try #require(URL(string: "\(route)?src=\(address.absoluteString)")))
+            handler.confirm()
+            await handler.waitForWork()
+            #expect(handler.phase == expected, "\(route) \(path)")
+            #expect(handler.coordinator.pending?.plan.totalCount == (expected == .reviewing ? 1 : nil))
+            #expect(server.requests(startingWith: "/") == requests + 1)
+            handler.cancel()
         }
         #expect(books.sources.isEmpty && rss.sources.isEmpty)
     }

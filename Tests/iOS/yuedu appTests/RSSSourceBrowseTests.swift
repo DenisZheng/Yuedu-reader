@@ -19,6 +19,26 @@ struct RSSSourceBrowseTests {
         #expect(RSSSourceBrowse.sources(input, folders: [folder], unreadIDs: ["a"]) == [first])
     }
 
+    @Test("首页搜索跨分组且包含已读源，清空恢复筛选，旧关键词和旧配置的结果失效")
+    @MainActor func homeSearchScope() throws {
+        let store = RSSStore(storageDirectory: URL.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let group = RSSSourceBrowse.folder("selected")
+        func key(_ query: String, grid: Bool = true) -> RSSSourceBrowseKey? {
+            RSSSourceBrowseKey(store: store, grid: grid, group: group, hideRead: true, query: query)
+        }
+        #expect(key(" \n", grid: false) == nil)
+        let normal = try #require(key(""))
+        #expect(normal.group == group && normal.hideRead)
+        let search = try #require(key("  新闻 \n", grid: false))
+        #expect(search.query == "新闻" && search.group == RSSSourceBrowse.allGroups && !search.hideRead)
+        #expect(search == key("新闻"))
+        #expect(!search.canDisplay(normal) && !normal.canDisplay(search))
+        #expect(!search.canDisplay(key("新")))
+        store.sources = [RSSSource(name: "新订阅", url: "fixture")]
+        #expect(!search.canDisplay(key("新闻")))
+        #expect(key("  ")?.canDisplay(normal) == true)
+    }
+
     @Test("全选当前列表保留其他分类的选择，批量删除不会按分类扩大范围")
     @MainActor func selectionAndDeletion() async throws {
         let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
