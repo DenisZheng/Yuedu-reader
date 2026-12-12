@@ -196,9 +196,11 @@ struct iPadReaderAdaptationTests {
         #expect(frame.maxY <= host.view.bounds.height - host.view.safeAreaInsets.bottom)
         let hit = host.view.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil)
         #expect(hit === slider || hit?.isDescendant(of: slider) == true)
-        // SwiftUI can normalize the underlying UISlider range to 0...1.
-        slider.value = slider.minimumValue + (slider.maximumValue - slider.minimumValue) * 10 / 77
-        slider.sendActions(for: .valueChanged)
+        // 只有松手提交页码，拖动经过的页不触发加载。
+        slider.sendActions(for: .touchDown)
+        slider.setFraction(10.0 / 77)
+        #expect(jumpedPage == nil)
+        slider.sendActions(for: .touchUpInside)
         // Plain forward progress: a right-to-left book mirrors the track, not the value.
         #expect(jumpedPage == 10)
 

@@ -71,6 +71,8 @@ final class FixedPageWebtoonCell: UICollectionViewCell {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit { loadTask?.cancel() }
+
     func configure(
         page: FixedPage,
         index: Int,
@@ -101,15 +103,14 @@ final class FixedPageWebtoonCell: UICollectionViewCell {
         }
         spinner.startAnimating()
         let renderScale = traitCollection.displayScale
-        loadTask = Task { [weak self] in
-            guard let self else { return }
+        loadTask = Task { [weak self, targetWidth, cropBorders] in
             let image = await FixedPageImageLoader.loadImage(
                 for: page,
                 targetWidth: targetWidth,
                 renderScale: renderScale,
                 cropBorders: cropBorders
             )
-            if Task.isCancelled { return }
+            guard let self, !Task.isCancelled else { return }
             self.spinner.stopAnimating()
             guard let image else { return }
             self.show(image, of: page)

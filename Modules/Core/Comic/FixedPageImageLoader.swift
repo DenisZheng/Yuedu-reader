@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 import Nuke
 
@@ -54,11 +55,14 @@ enum FixedPageImageLoader {
         let name = diagnosticName(for: page)
         return ImageRequest(
             id: decoder.cacheKeyPrefix + src,
-            data: {
+            dataPublisher: cancellablePageData {
+                try Task.checkCancellation()
                 let (raw, _) = try await ImagePipeline.shared.data(for: rawRequest)
+                try Task.checkCancellation()
                 // Nothing to decode; the pipeline reports the empty page itself.
                 guard !raw.isEmpty else { return raw }
                 if let decoded = await decoder.decode(raw, src: src) { return decoded }
+                try Task.checkCancellation()
                 // The project's decode contract (`SourceImageDecoder`, the text reader's
                 // illustrations): a rule that returns nothing leaves the bytes as downloaded,
                 // so a broken rule shows a wrong-looking page rather than none. Legado's
@@ -70,8 +74,28 @@ enum FixedPageImageLoader {
                 )
                 return raw
             },
-            processors: processors
+            processors: processors,
+            // 只有原图下载占用 Nuke 的下载队列，否则外层任务可能占满队列再等待自己的原图。
+            options: .skipDataLoadingQueue
         )
+    }
+
+    // Nuke 12 的异步 data 闭包在取消订阅后仍会运行，须把最后一个订阅者的取消传到原图下载。
+    private static func cancellablePageData(
+        _ load: @escaping @Sendable () async throws -> Data
+    ) -> some Publisher<Data, Error> {
+        Deferred {
+            var task: Task<Void, Never>?
+            let future = Future<Data, Error> { promise in
+                // Combine 的回调未标 Sendable，只交给下方一个任务调用一次。
+                nonisolated(unsafe) let resolve = promise
+                task = Task {
+                    do { resolve(.success(try await load())) }
+                    catch { resolve(.failure(error)) }
+                }
+            }
+            return future.handleEvents(receiveCancel: { task?.cancel() })
+        }
     }
 
     /// `renderScale` is the pixels per point a page rasterized on demand (fixed-layout EPUB,

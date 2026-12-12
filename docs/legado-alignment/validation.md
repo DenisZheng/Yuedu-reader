@@ -2296,6 +2296,28 @@ YUEDU_DEST="$(bash scripts/sim.sh dest 'iPad mini')" bash scripts/xctest.sh -- \
 
 iPhone 18 Pro Max：`Test run with 6 tests in 2 suites passed`、`Executed 5 tests, with 0 failures`。iPad mini（A20 Pro）：两项搜索和深色大字方格共 `Executed 3 tests, with 0 failures`。两次均为 `** TEST SUCCEEDED **`。复用五语文案，`ruby scripts/check_localizations.rb` 输出 `Localization OK: Resources/*.lproj/Localizable.strings (5 files, 4415 keys)`。未验真机、iOS 17、人工 VoiceOver 或系统文件保存操作。回退只需撤回首页搜索、筛选条件及配套测试，无存储或数据迁移。
 
+## 长章节漫画跳页和换书首图（2026-12-12）
+
+- 本机回环服务，两本各 240 页的合成漫画，隔离书库。只让第一本第 1、2、90、121 页和第二本第 1 页立即返回 PNG，其余图片保持等待。修复前连续跳转后，后面三张图的请求数都是 0。另起测试进程，12 张有 `imageDecode` 的图片全部设为立即返回，原图请求数仍为 0；逐个取消不响应的规则图片时，第 6 张原图未发出。
+- 拖动只预览页码，松手提交一次，取消不跳；跳远、离屏和退出时取消过期的预取或页面任务。规则图片的外层处理不占 Nuke 下载位置，只有原图排队，最后一位使用者取消时同时取消原图任务。未提高下载并发上限。
+- 修复后在真实阅读控制器检查目标页的图片和所在窗口。顺读、连续跳到第 90 和 121 页均显示；确认第 141 页已发出请求且尚未响应，退出后在同一进程打开第二本，首图显示。第 90、121 页和第二本首图各请求 1 次。另测 12 张规则图全部完成、原图请求 12 次，连续 8 次发出原图请求后取消均可继续。进度条控件单独覆盖取消、松手与辅助功能逐页调整。
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  -only-testing:'yuedu appTests/FixedPageImageSchedulingTests' \
+  -only-testing:'yuedu appTests/iPadReaderAdaptationTests/fixedPageNativeToolbar(width:)' \
+  -only-testing:'yuedu appTests/FixedPageImageDecodeTests' \
+  -only-testing:'yuedu appTests/FixedPagePageCachedImageTests' \
+  -only-testing:'yuedu appTests/FixedPageLongImageTests' \
+  -only-testing:'yuedu appTests/FixedPageNextChapterPrefetchTests' \
+  -only-testing:'yuedu appTests/FixedPageWebtoonImageContinuityTests' \
+  -only-testing:'yuedu appTests/FixedPagePositionSaveTests'
+```
+
+iPhone 18 Pro Max 模拟器，iOS 27.2，`Test run with 33 tests in 8 suites passed`，`** TEST SUCCEEDED **`。逐项核对为 32 项通过、1 项按开关跳过（300 本书架性能用例）。以上为合成内容，不含用户站点或真机验证。日志在本地 `.git/manga-jump.8vrjtY/`。回退到 `e130b532` 的图片加载、固定页阅读器和对应测试即可，无数据变更。
+
 ## 在线文本书首次从目录跳到未下载章节（2026-12-12）
 
 Xcode 27.2，iPhone 18 Pro Max 模拟器，iOS 27.2。使用本机回环服务和临时书架、临时书源，每次生成一本 60 章的在线文本书。通过启动参数指定排版，不清除模拟器的已有设置。

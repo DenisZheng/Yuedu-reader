@@ -297,6 +297,7 @@ struct FixedPageReaderControlsOverlay: View {
     var onOpenTouchZoneEditor: () -> Void
     @State private var showSettings = false
     @State private var pendingTouchZoneEditor = false
+    @State private var scrubPage: Int?
 
     var body: some View {
         GeometryReader { geometry in
@@ -360,8 +361,13 @@ struct FixedPageReaderControlsOverlay: View {
     }
 
     private var pageIndicatorText: String {
-        String(format: localized("第 %d / %d 頁"), state.currentPage + 1,
-               max(state.totalPages, state.currentPage + 1))
+        let number = (scrubPage ?? state.currentPage) + 1
+        return String(format: localized("第 %d / %d 頁"), number, max(state.totalPages, number))
+    }
+
+    private func jump(to page: Int) {
+        guard page != state.currentPage, (0..<state.totalPages).contains(page) else { return }
+        state.onJumpToPage?(page)
     }
 
     private var bottomBar: some View {
@@ -373,13 +379,18 @@ struct FixedPageReaderControlsOverlay: View {
             // a VStack instead centres them as a pair and leaves the slider
             // about 6pt above the bar's centre line.
             ZStack {
-                Slider(
-                    value: Binding(
-                        get: { Double(state.currentPage) },
-                        set: { state.onJumpToPage?(Int($0.rounded())) }
-                    ),
-                    in: 0...Double(max(1, state.totalPages - 1)),
-                    step: 1
+                // 拖动时只预览页码，松手才翻页，避免为沿途每一页创建视图和图片请求。
+                ScrubSlider(
+                    value: Double(state.currentPage),
+                    bounds: 0...Double(max(1, state.totalPages - 1)),
+                    tint: DSColor.textPrimary,
+                    onScrub: { scrubPage = $0.map { Int($0.rounded()) } },
+                    onCommit: { value in
+                        scrubPage = nil
+                        jump(to: Int(value.rounded()))
+                    },
+                    onIncrement: { jump(to: state.currentPage + 1) },
+                    onDecrement: { jump(to: state.currentPage - 1) }
                 )
                 .disabled(state.totalPages <= 1)
                 // The value is always plain forward progress; a right-to-left
@@ -389,7 +400,6 @@ struct FixedPageReaderControlsOverlay: View {
                 // Inverting the value here instead filled the whole bar on page
                 // one of a manga, so a freshly opened book read as finished.
                 .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
-                .tint(DSColor.textPrimary)
                 .accessibilityLabel(localized("閱讀進度"))
                 .accessibilityValue(pageIndicatorText)
                 VStack(spacing: 0) {
@@ -663,13 +673,14 @@ struct FixedPageChapterListView: View {
         .environmentObject(BookStore())
 }
 
-#Preview("Controls overlay") {
+#Preview("漫画长章节进度条") {
     let state = FixedPageReaderState()
     state.chapterTitle = "第 1 話"
     state.chapterListItems = FixedPageChapterListItem.items(
         from: [OnlineChapterRef(index: 0, title: "第 1 話", url: "")]
     )
-    state.totalPages = 24
+    state.totalPages = 240
+    state.currentPage = 89
     return NavigationStack {
         ZStack {
             Color.black.ignoresSafeArea()

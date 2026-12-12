@@ -109,6 +109,19 @@ final class FixedPagePageViewController: UIViewController {
         load()
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if spinner.isAnimating { loadTask?.cancel() }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // UIPageViewController 可能复用刚刚离屏的页，已显示的图和失败重试按钮保持原状。
+        if spinner.isAnimating, loadTask?.isCancelled == true { load() }
+    }
+
+    deinit { loadTask?.cancel() }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         layoutImage()
@@ -163,15 +176,15 @@ final class FixedPagePageViewController: UIViewController {
         }
         spinner.startAnimating()
         let renderScale = traitCollection.displayScale
-        loadTask = Task { [weak self] in
-            guard let self else { return }
+        let cropBorders = fixedPageReaderConfiguration.cropBorders
+        loadTask = Task { [weak self, page, targetWidth] in
             let image = await FixedPageImageLoader.loadImage(
                 for: page,
                 targetWidth: targetWidth,
                 renderScale: renderScale,
-                cropBorders: fixedPageReaderConfiguration.cropBorders
+                cropBorders: cropBorders
             )
-            if Task.isCancelled { return }
+            guard let self, !Task.isCancelled else { return }
             self.spinner.stopAnimating()
             if let image {
                 self.show(image)

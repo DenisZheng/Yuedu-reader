@@ -45,7 +45,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
     /// last quarter asks for them, and each ask used to fetch and parse that chapter on the
     /// main thread again (FB-114, simulator: 1.24 ms for 70 images) and cancel the one before.
     private var prefetchedNextChapter: Int?
-    private var imagePrefetcher = ImagePrefetcher()
+    private let imagePrefetcher = ImagePrefetcher()
     private var currentPages: [FixedPage] = []
     /// Shared with the mode readers, which read it when they load a page or configure a cell.
     private let targetWidthSource = FixedPageTargetWidth()
@@ -246,6 +246,11 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         savePosition(page: currentChapterPage, notifyLibraryViews: true)
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        stopImagePrefetching()
+    }
+
     /// The one place this reader writes its position. Nothing is saved before a chapter has
     /// been on screen (`hasShownChapter`).
     private func savePosition(page: Int, chapter: Int? = nil, forceSave: Bool = false, notifyLibraryViews: Bool) {
@@ -356,8 +361,7 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         chapterIndex = index
         currentPages = []
         heldChapters.clear()
-        prefetchTask?.cancel()
-        prefetchedNextChapter = nil
+        stopImagePrefetching()
         state.currentChapterIndex = index
         state.isLoading = true
         state.errorMessage = nil
@@ -642,8 +646,10 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
 
     /// Shows `page` of the current chapter, wherever the reader holds it.
     private func showPage(_ page: Int) {
-        guard let held = heldChapters.heldPage(forPage: page, inChapter: chapterIndex) else { return }
-        reader?.goToPage(held, animated: false)
+        guard let reader, let held = heldChapters.heldPage(forPage: page, inChapter: chapterIndex) else { return }
+        // 连续翻页仍复用相邻预取；跨页跳转不让旧位置的预取排在新位置之前。
+        if abs(held - reader.currentPageIndex()) > 1 { stopImagePrefetching() }
+        reader.goToPage(held, animated: false)
     }
 
     func readerRequestsNextChapter() { loadNextChapter() }
@@ -795,6 +801,13 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
         }
     }
 
+    private func stopImagePrefetching() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetchedNextChapter = nil
+        imagePrefetcher.stopPrefetching()
+    }
+
     private func prefetchCurrentChapterPages(pages: [FixedPage], currentPage: Int) {
         let start = currentPage + 1
         // Rasterized pages are megabytes each and are produced by our own CPU work,
@@ -830,25 +843,25 @@ final class FixedPageReaderViewController: UIViewController, FixedPageReaderCont
                     store: store
                 )
             } catch {
+                guard !Task.isCancelled else { return }
                 AppLogger.error("Next manga chapter prefetch failed", error: error)
                 // The next page turned asks again, as each one did before it was asked once.
                 if self.prefetchedNextChapter == nextIndex { self.prefetchedNextChapter = nil }
                 return
             }
+            guard !Task.isCancelled else { return }
             let localDir = MangaChapterParser.chapterDirectory(bookId: book.id, chapterIndex: nextIndex)
             let pages = MangaChapterParser.pages(
                 from: package.content, headers: headers, localDir: localDir, imageDecoder: imageDecoder
             )
             let prefetchCount = min(3, pages.count)
             guard prefetchCount > 0 else { return }
-            await MainActor.run {
-                FixedPageImageLoader.prefetch(
-                    Array(pages.prefix(prefetchCount)),
-                    targetWidth: self.targetWidth,
-                    renderScale: self.traitCollection.displayScale,
-                    cropBorders: self.fixedPageReaderConfiguration.cropBorders,
-                    using: self.imagePrefetcher)
-            }
+            FixedPageImageLoader.prefetch(
+                Array(pages.prefix(prefetchCount)),
+                targetWidth: self.targetWidth,
+                renderScale: self.traitCollection.displayScale,
+                cropBorders: self.fixedPageReaderConfiguration.cropBorders,
+                using: self.imagePrefetcher)
         }
     }
 
