@@ -36,14 +36,16 @@ struct RSSSourceManagementView: View {
     }
 
     private var selectedFolder: RSSFolder? {
-        store.orderedFolders().first { RSSSourceBrowse.folder($0.id) == group }
+        guard group.hasPrefix("folder:") else { return nil }
+        let targetID = String(group.dropFirst("folder:".count))
+        return store.folders.first { $0.id == targetID }
     }
 
     private var allSelectedAreDirectlyPrivate: Bool {
         let ids = selectedForDeletion
         guard !ids.isEmpty else { return false }
-        let privacy = PrivacySettingsStore.shared
-        return ids.allSatisfy { privacy.isRSSSourceDirectlyPrivate($0) }
+        let privateIDs = PrivacySettingsStore.shared.privateRSSSourceIDSet
+        return ids.isSubset(of: privateIDs)
     }
 
     var body: some View {
@@ -58,11 +60,8 @@ struct RSSSourceManagementView: View {
                     Toggle(localized("將此分類設為私密分組"), isOn: Binding(
                         get: { privacy.isRSSGroupPrivate(folder.name) },
                         set: { isPrivate in
-                            privacy.setRSSGroupPrivate(isPrivate, groupName: folder.name)
-                            if isPrivate {
-                                store.pruneDeliveredNotifications(for: store.sources(in: folder).map(\.id))
-                            } else {
-                                RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                            Task {
+                                await privacy.applyRSSGroupPrivate(isPrivate, groupName: folder.name, store: store)
                             }
                         }
                     ))
@@ -185,7 +184,9 @@ struct RSSSourceManagementView: View {
                     resultFilter = nil
                 }
                 selectionInvalidated = false
-                checker.start(sources: store.sources.filter { ids.contains($0.id) }, owner: store)
+                let privacy = PrivacySettingsStore.shared
+                let unlockedSources = store.sources.filter { ids.contains($0.id) && !privacy.isRSSSourceLocked($0) }
+                checker.start(sources: unlockedSources, owner: store)
             }
             Button(localized("取消"), role: .cancel) { checkIDs = nil }
         } message: {
@@ -209,11 +210,8 @@ struct RSSSourceManagementView: View {
             let ids = Array(selectedForDeletion)
             guard !ids.isEmpty else { return }
             let nextPrivate = !allSelectedAreDirectlyPrivate
-            PrivacySettingsStore.shared.setRSSSourcePrivate(nextPrivate, sourceIDs: ids)
-            if nextPrivate {
-                store.pruneDeliveredNotifications(for: ids)
-            } else {
-                RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+            Task {
+                await PrivacySettingsStore.shared.applyRSSSourcesPrivate(nextPrivate, sourceIDs: ids, store: store)
             }
         }
         .disabled(isLoadingSources || selectedForDeletion.isEmpty)

@@ -159,7 +159,8 @@ private struct ExploreHomeRoot: View {
         // 中繼資料語言偏好推薦: a module's 地區 that follows it reads it.
         [tabModel.isLoaded, pageStore.page, connections.catalogs.map(\.id), exploreSources.map(\.bookSourceUrl), availability.isAvailable,
          aozora.catalog != nil, aggregation.settings.hiddenFromLatest, aggregation.readingLanguages.language,
-         modules.disabled, modules.modules.map { "\($0.module.id)@\($0.module.version)" }]
+         modules.disabled, modules.modules.map { "\($0.module.id)@\($0.module.version)" },
+         PrivacySettingsStore.shared.bookSourcePrivacyRevision]
     }
 
     /// Every section is settled with nothing in it, so the home would be blank: a China
@@ -390,6 +391,7 @@ private struct ExploreHomeRoot: View {
                 .transition(.opacity)
         } else if let carouselGroup {
             HomeRowHost(group: carouselGroup, store: store, aozoraIndex: aozora.catalog, model: model, isEditable: true,
+                        bookPrivacy: PrivacySettingsStore.shared.bookPrivacySnapshot,
                         push: push, openSettings: { choosesCarousel = true })
                 .environment(\.homeRowIsCarousel, true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { carouselHeight = $0 }
@@ -424,6 +426,7 @@ private struct ExploreHomeRoot: View {
 
     private func groupHost(_ group: HomeSectionGroup, model: HomeModel, isEditable: Bool) -> some View {
         HomeRowHost(group: group, store: store, aozoraIndex: aozora.catalog, model: model, isEditable: isEditable,
+                    bookPrivacy: PrivacySettingsStore.shared.bookPrivacySnapshot,
                     push: push,
                     openSettings: { path.append(HomeEditRoute.section(group.section.id)) })
     }
@@ -602,6 +605,7 @@ struct HomeRowHost: View {
     /// A section of the reader's home: its long press edits the 首頁配置. A library's own sections
     /// are made, not saved, and have nothing to edit.
     let isEditable: Bool
+    var bookPrivacy: PrivacySettingsStore.BookPrivacySnapshot = .empty
     let push: (ExplorePush) -> Void
     let openSettings: () -> Void
     @State private var confirmsDelete = false
@@ -617,7 +621,8 @@ struct HomeRowHost: View {
     private var row: some View {
         // In a layout of lists, AI 推薦 is a card of its list, opening its page.
         if group.section.binding == .aiRecommendations, !group.section.drawsLists {
-            AIRecommendationRow(section: group.section, title: group.title, actions: actions, open: open)
+            AIRecommendationRow(section: group.section, title: group.title, actions: actions,
+                                privacySnapshot: bookPrivacy, open: open)
         } else {
             rowView
         }

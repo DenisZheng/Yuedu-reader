@@ -74,11 +74,12 @@ struct RSSSourceGridLabel: View {
     let source: RSSSource
     let unreadCount: Int
     var isPrivate: Bool = false
+    var isLocked: Bool = false
     @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
         VStack(spacing: DSSpacing.sm) {
             ZStack(alignment: .bottomTrailing) {
-                RSSFaviconView(source: source, size: DSLayout.rssThumbnailSide)
+                RSSFaviconView(source: source, size: DSLayout.rssThumbnailSide, isLocked: isLocked)
                     .accessibilityHidden(true)
                 if isPrivate {
                     Image(systemName: "lock.fill")

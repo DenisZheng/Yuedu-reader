@@ -15,15 +15,18 @@ final class ShelfProvider: CollectionBrowsing {
     private let sources: @MainActor () -> [BookSource]
     /// The order the 書架 tab sorts by, which 探索's 書架 section follows.
     private let sortOrder: @MainActor () -> BookSortOrder
+    private let privacy: PrivacySettingsStore
 
     init(store: BookStore, webDAVRoots: @escaping @MainActor () -> [String: URL] = ShelfProvider.liveWebDAVRoots,
          candidates: ForYouCandidateStore = .shared, sources: @escaping @MainActor () -> [BookSource] = { BookSourceStore.shared.sources },
-         sortOrder: @escaping @MainActor () -> BookSortOrder = { BookSortOrder.saved() }) {
+         sortOrder: @escaping @MainActor () -> BookSortOrder = { BookSortOrder.saved() },
+         privacy: PrivacySettingsStore = .shared) {
         self.store = store
         self.webDAVRoots = webDAVRoots
         self.candidates = candidates
         self.sources = sources
         self.sortOrder = sortOrder
+        self.privacy = privacy
     }
 
     static func liveWebDAVRoots() -> [String: URL] {
@@ -87,8 +90,8 @@ final class ShelfProvider: CollectionBrowsing {
 
     /// 繼續閱讀: the copies opened most recently, newest first (design §13.3), leaving out
     /// those taken out since they were last opened (5d-3c).
-    func continueReading(limit: Int) -> [CollectionEntry] {
-        items(recentlyOpened(limit: limit))
+    func continueReading(limit: Int) async -> [CollectionEntry] {
+        items(await recentlyOpened(limit: limit))
     }
 
     /// 書架 (feedback #24): the shelf's books in the 書架 tab's order, the first `limit`. Books
@@ -118,35 +121,52 @@ final class ShelfProvider: CollectionBrowsing {
         }
     }
 
-    private func recentlyOpened(limit: Int, where included: (ReadingBook) -> Bool = \.isInContinueReading) -> [ReadingBook] {
-        let privacy = PrivacySettingsStore.shared
-        return Array(store.books
-            .compactMap { book -> (ReadingBook, Date)? in
-                guard included(book), !privacy.isWorkHidden(book) else { return nil }
-                return book.lastOpenedDate.map { (book, $0) }
+    private func recentlyOpened(
+        limit: Int,
+        includeCleared: Bool = false,
+        where included: @escaping @Sendable (ReadingBook) -> Bool = \.isInContinueReading
+    ) async -> [ReadingBook] {
+        let books = store.books
+        let sourceList = sources()
+        let snapshot = privacy.bookPrivacySnapshot
+        return await Task.detached(priority: .userInitiated) {
+            SourcePerfTrace.span("home.continueReading.filter", "main=\(Thread.isMainThread) books=\(books.count)") {
+                let sourcesByID = Dictionary(sourceList.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                return Array(books
+                    .compactMap { book -> (ReadingBook, Date)? in
+                        guard included(book),
+                              !snapshot.isBookHidden(book, sourcesByID: sourcesByID),
+                              includeCleared || !snapshot.isBookClearedFromReadingHistory(book) else { return nil }
+                        return book.lastOpenedDate.map { (book, $0) }
+                    }
+                    .sorted { $0.1 > $1.1 }
+                    .prefix(limit)
+                    .map(\.0))
             }
-            .sorted { $0.1 > $1.1 }
-            .prefix(limit)
-            .map(\.0))
+        }.value
     }
 
     /// 相關 (unified library 5c-4): what `RelatedWorks` picks around the copy opened most
     /// recently, from the shelf and the WebDAV index, leaving out 繼續閱讀's copies. Empty when
     /// nothing has been opened.
     func related(limit: Int) async -> [CollectionEntry] {
-        let privacy = PrivacySettingsStore.shared
-        let opened = recentlyOpened(limit: limit)
+        let opened = await recentlyOpened(limit: limit)
         guard let seed = opened.first.map({ SourceItemKey.copy($0.id) }) else { return [] }
         let started = SourcePerfTrace.now
         let index = await store.workIndex.current()
         let files = store.workIndex.indexedFiles
         // Read after the refresh, so a copy removed meanwhile is not offered.
-        let visibleBooks = store.books.filter { !privacy.isWorkHidden($0) }
-        let shelf = Dictionary(visibleBooks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let shown = Set(shelf.keys.map(SourceItemKey.copy)).union(files.keys)
+        let books = store.books
+        let sourceList = sources()
+        let snapshot = privacy.bookPrivacySnapshot
         let continueReading = Set(opened.map { SourceItemKey.copy($0.id) })
-        let picked = await Task.detached(priority: .userInitiated) {
-            RelatedWorks.pick(in: index, seed: seed, continueReading: continueReading, shown: shown, limit: limit)
+        let (shelf, picked) = await Task.detached(priority: .userInitiated) {
+            let sourcesByID = Dictionary(sourceList.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let visibleBooks = books.filter { !snapshot.isBookHidden($0, sourcesByID: sourcesByID) }
+            let shelf = Dictionary(visibleBooks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let shown = Set(shelf.keys.map(SourceItemKey.copy)).union(files.keys)
+            let picked = RelatedWorks.pick(in: index, seed: seed, continueReading: continueReading, shown: shown, limit: limit)
+            return (shelf, picked)
         }.value
         let entries = entries(for: picked, shelf: shelf, files: files)
         SourcePerfTrace.record("home.related", "continueReading=\(opened.count) works=\(index.works.count) shown=\(entries.count)",
@@ -228,7 +248,7 @@ final class ShelfProvider: CollectionBrowsing {
     /// or read to the end, from the shelf and the WebDAV index. The first load reads the local
     /// copies' series numbers once (`SeriesNumberBackfill`), so it waits for that pass.
     func nextInSeries(limit: Int) async -> [CollectionEntry] {
-        let opened = recentlyOpened(limit: limit) { $0.isInContinueReading || $0.isReadToEnd }
+        let opened = await recentlyOpened(limit: limit) { $0.isInContinueReading || $0.isReadToEnd }
         guard !opened.isEmpty else { return [] }
         await store.seriesNumberBackfill.runOnce()
         let started = SourcePerfTrace.now

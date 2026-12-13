@@ -1134,8 +1134,10 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         let privacy = PrivacySettingsStore.shared
         let book = records[idx]
         privacy.noteWorkOpened(title: book.title, author: book.author)
+        let sourceIdentity = privacy.resolvedBookSourceIdentity(for: book)
         let shouldTrack = privacy.shouldRecordReadingHistory(
-            sourceURL: book.source,
+            sourceURL: sourceIdentity.url,
+            sourceGroup: sourceIdentity.group,
             title: book.title,
             author: book.author
         ) && !privacy.isBookFromPrivateSource(book)
@@ -1635,18 +1637,20 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         let privacy = PrivacySettingsStore.shared
         let entries = books.compactMap { book -> OffShelfReadRecords.Record? in
             guard let lastRead = book.lastOpenedDate else { return nil }
+            let sourceIdentity = privacy.resolvedBookSourceIdentity(for: book)
             guard privacy.shouldRecordReadingHistory(
-                sourceURL: book.source,
+                sourceURL: sourceIdentity.url,
+                sourceGroup: sourceIdentity.group,
                 title: book.title,
                 author: book.author
             ), !privacy.isBookFromPrivateSource(book) else { return nil }
-            let sourceKey = (book.isOnline && book.source != "local" && !book.source.isEmpty) ? book.source : nil
             return .init(
                 title: book.title,
                 author: book.author,
                 coverUrl: book.coverUrl ?? "",
                 lastRead: lastRead,
-                sourceKey: sourceKey
+                sourceKey: sourceIdentity.url,
+                sourceGroup: sourceIdentity.group
             )
         }
         OffShelfReadRecords.record(entries, defaults: offShelfReadRecordsDefaults)

@@ -116,9 +116,10 @@ final class RSSSourceHealthChecker {
     @ObservationIgnored private var activeIDs: Set<String> = []
     @ObservationIgnored private var checkedSources: [String: CheckedSource] = [:]
 
-    func start(sources: [RSSSource], owner: RSSStore, session: URLSession? = nil) {
+    func start(sources: [RSSSource], owner: RSSStore, session: URLSession? = nil, privacy: PrivacySettingsStore = .shared) {
         cancel()
         let previous = task
+        let sources = sources.filter { !privacy.isRSSSourceLocked($0) }
         total = sources.count; completed = 0
         guard !sources.isEmpty else { return }
         // 整批排队时先撤回旧结果；取消后未轮到的源不冒充本次已验证。
@@ -154,7 +155,7 @@ final class RSSSourceHealthChecker {
                         pending.removeFirst()
                         let source = next.source
                         guard let ticket = owner.requestTicket(for: source.id, allowsDisabledDiagnostic: true),
-                              owner.source(id: source.id) == source else { continue }
+                              owner.source(id: source.id)?.matchesRuntimeContract(of: source) == true else { continue }
                         let checked = CheckedSource(source: source, ticket: ticket)
                         checkedSources[source.id] = checked
                         activeIDs.insert(source.id)
@@ -173,7 +174,7 @@ final class RSSSourceHealthChecker {
                     activeIDs.remove(id)
                     feedHosts[id] = nil
                     // 删除、改配置或登录变化后，不把晚到检查结果贴到新源上。
-                    if owner.accepts(checked.ticket), owner.source(id: id) == checked.source { results[id] = outcome }
+                    if owner.accepts(checked.ticket), owner.source(id: id)?.matchesRuntimeContract(of: checked.source) == true { results[id] = outcome }
                     completed += 1
                 }
             }
@@ -233,7 +234,8 @@ final class RSSSourceHealthChecker {
     func retainResults(for sources: [RSSSource]) {
         guard !checkedSources.isEmpty else { return }
         let current = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for id in Array(checkedSources.keys) where checkedSources[id]?.source != current[id] {
+        for id in Array(checkedSources.keys)
+            where current[id].map({ checkedSources[id]?.source.matchesRuntimeContract(of: $0) != true }) ?? true {
             results[id] = nil; checkedSources[id] = nil
         }
     }
@@ -246,7 +248,7 @@ final class RSSSourceHealthChecker {
                 var idsByKind: [Outcome.Kind: Set<String>] = [:]
                 for source in sources {
                     guard let outcome = outcomes[source.id], let check = checks[source.id],
-                          check.source == source, revisions.matches(check.ticket) else { continue }
+                          check.source.matchesRuntimeContract(of: source), revisions.matches(check.ticket) else { continue }
                     idsByKind[outcome.kind, default: []].insert(source.id)
                 }
                 return Outcome.Kind.ordered(Set(idsByKind.keys)).compactMap { kind in

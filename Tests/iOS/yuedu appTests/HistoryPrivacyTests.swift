@@ -12,7 +12,7 @@ struct HistoryPrivacyTests {
     }
 
     @Test("搜索词支持单条移除与永久隐藏，隐藏后不再记录和显示")
-    func searchQuerySingleRemoveAndPermanentHide() {
+    func searchQuerySingleRemoveAndPermanentHide() async {
         let (defaults, suiteName) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -28,6 +28,7 @@ struct HistoryPrivacyTests {
         #expect(store.isSearchQueryHidden("紅樓夢"))
         #expect(!store.shouldRecordSearchQuery("紅樓夢"))
         #expect(recents.visibleQueries(hiding: store.hiddenSearchQueryKeySet) == ["三體"])
+        await store.flushPersistence()
 
         // 重建 store 后持久保持隐藏
         let reloaded = PrivacySettingsStore(defaults: defaults)
@@ -37,10 +38,11 @@ struct HistoryPrivacyTests {
         // 取消隐藏后恢复可记录
         reloaded.unhideSearchQuery("紅樓夢")
         #expect(reloaded.shouldRecordSearchQuery("紅樓夢"))
+        await reloaded.flushPersistence()
     }
 
     @Test("最近阅读单条移除在下次打开后恢复，永久隐藏在再次打开后仍不显示")
-    func recentReadingSingleDismissVsPermanentHide() {
+    func recentReadingSingleDismissVsPermanentHide() async {
         let (defaults, suiteName) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -91,6 +93,7 @@ struct HistoryPrivacyTests {
         )
         #expect(afterPermanentHide.map(\.title) == ["作品A"])
         #expect(bookB.currentPosition == 0.72)
+        await store.flushPersistence()
     }
 
     @Test("未入书架记录支持单条删除与永久隐藏")
@@ -113,5 +116,44 @@ struct HistoryPrivacyTests {
         #expect(decoded.showRecentReading == true)
         #expect(decoded.requireBiometricsForPrivateContent == false)
         #expect(decoded.hideAppPreviewInBackground == true)
+    }
+
+    @Test("隐藏作品同时从 AI 推荐输入与已有缓存推荐结果中过滤")
+    func hiddenWorksExcludedFromAIRecommendationsPromptAndCache() async {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let privacy = PrivacySettingsStore(defaults: defaults)
+        let now = Date()
+
+        var publicBook = ReadingBook(title: "公开小说", author: "作者A", contentFilename: "a.epub")
+        publicBook.lastOpenedDate = now
+        var hiddenBook = ReadingBook(title: "隐藏小说", author: "作者B", contentFilename: "b.epub")
+        hiddenBook.lastOpenedDate = now.addingTimeInterval(10)
+
+        privacy.hideWork(title: "隐藏小说", author: "作者B")
+
+        let recentForAI = await AIRecommendationService.recentlyRead([publicBook, hiddenBook], privacy: privacy)
+        #expect(recentForAI.map(\.title) == ["公开小说"])
+
+        let list = AIRecommendationList(
+            entries: [
+                .init(work: .init(title: "隐藏小说", author: "作者B", reason: "理由1")),
+                .init(work: .init(title: "公开推荐", author: "作者C", reason: "理由2"))
+            ],
+            generatedAt: now,
+            service: "Test",
+            model: "test-model"
+        )
+        let visibleEntries = AIRecommendationProvider.entries(from: list, privacy: privacy)
+        #expect(visibleEntries.count == 1)
+        if case .item(_, let summary, _) = visibleEntries.first {
+            #expect(summary.title == "公开推荐")
+        } else {
+            Issue.record("expected item entry")
+        }
+        let reasons = AIRecommendationProvider.reasons(from: list, privacy: privacy)
+        #expect(reasons.count == 1)
+        await privacy.flushPersistence()
     }
 }

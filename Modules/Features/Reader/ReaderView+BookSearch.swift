@@ -5,7 +5,7 @@ import SwiftUI
 extension ReaderView {
     /// Per book, so each book offers its own recent searches.
     var bookSearchHistoryKey: String {
-        "yd_reader_search_history_\(bookId.uuidString)"
+        RecentSearchQueries.readerBookHistoryKeyPrefix + bookId.uuidString
     }
 
     var bookSearchSignature: ReaderBookSearchSession.ContentSignature {

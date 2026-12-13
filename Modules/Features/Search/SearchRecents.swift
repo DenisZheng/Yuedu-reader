@@ -6,6 +6,7 @@ import Foundation
 /// device in user defaults, through `@AppStorage(RecentSearchQueries.storageKey)`.
 struct RecentSearchQueries: Equatable {
     static let storageKey = "yd_search_recent_queries"
+    static let readerBookHistoryKeyPrefix = "yd_reader_search_history_"
     /// How many it keeps, and lists.
     static let limit = 5
 
@@ -124,6 +125,7 @@ enum RecentReadingSelection {
         dismissedAt: [String: Date] = [:],
         excludedShelfBookIDs: Set<UUID> = [],
         excludedSourceKeys: Set<String> = [],
+        excludedSourceGroupKeys: Set<String> = [],
         limit: Int = limit
     ) -> [Entry] {
         let shelfKeys = Set(shelf.map { OffShelfReadRecords.bookKey(title: $0.title, author: $0.author) })
@@ -132,9 +134,19 @@ enum RecentReadingSelection {
             return book.lastOpenedDate.map { (.shelf(book), $0) }
         }
         let offShelf = records
-            .filter {
-                !shelfKeys.contains(OffShelfReadRecords.bookKey(title: $0.title, author: $0.author))
-                    && ($0.sourceKey.map { !excludedSourceKeys.contains($0) } ?? true)
+            .filter { record in
+                guard !shelfKeys.contains(OffShelfReadRecords.bookKey(title: record.title, author: record.author)) else {
+                    return false
+                }
+                if let sourceKey = record.sourceKey, excludedSourceKeys.contains(sourceKey) {
+                    return false
+                }
+                if !excludedSourceGroupKeys.isEmpty,
+                   let groupRaw = record.sourceGroup,
+                   PrivacySettingsStore.matchesPrivateBookSourceGroup(groupRaw, privateGroupKeys: excludedSourceGroupKeys) {
+                    return false
+                }
+                return true
             }
             .map { (entry: Entry.record($0), date: $0.lastRead) }
         return (opened + offShelf)

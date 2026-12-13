@@ -15,6 +15,7 @@ struct AIRecommendationRow: View {
     let open: (HomeCardContent, [HomeCardContent]) -> Void
     /// False in the editor's preview, which must never spend the reader's quota.
     var canGenerate = true
+    var privacySnapshot: PrivacySettingsStore.BookPrivacySnapshot = .empty
 
     @EnvironmentObject private var shelf: BookStore
     @ObservedObject private var recommendations: AIRecommendationStore
@@ -29,11 +30,13 @@ struct AIRecommendationRow: View {
 
     /// - Parameter service: the shared one; a preview passes its own, with its own store.
     init(section: HomeSection, title: String, actions: HomeSectionActions? = nil, canGenerate: Bool = true,
+         privacySnapshot: PrivacySettingsStore.BookPrivacySnapshot = .empty,
          service: AIRecommendationService? = nil, open: @escaping (HomeCardContent, [HomeCardContent]) -> Void) {
         self.section = section
         self.title = title
         self.actions = actions
         self.canGenerate = canGenerate
+        self.privacySnapshot = privacySnapshot
         self.open = open
         let service = service ?? .shared
         _service = ObservedObject(wrappedValue: service)
@@ -53,13 +56,21 @@ struct AIRecommendationRow: View {
 
     private var cards: [HomeCardContent] {
         guard let list else { return [] }
-        return Self.cards(for: list, store: shelf)
+        return Self.cards(for: list, store: shelf, privacySnapshot: privacySnapshot)
     }
 
     /// The stored works as cards, each carrying its reason into 作品詳情 (AI 推薦 8e).
-    static func cards(for list: AIRecommendationList, store: BookStore) -> [HomeCardContent] {
-        let reasons = AIRecommendationProvider.reasons(from: list)
-        return HomeRowContent(entries: AIRecommendationProvider.entries(from: list), store: store).cards
+    static func cards(
+        for list: AIRecommendationList,
+        store: BookStore,
+        privacySnapshot: PrivacySettingsStore.BookPrivacySnapshot? = nil
+    ) -> [HomeCardContent] {
+        let snapshot = privacySnapshot ?? PrivacySettingsStore.shared.bookPrivacySnapshot
+        let reasons = AIRecommendationProvider.reasons(from: list, privacySnapshot: snapshot)
+        return HomeRowContent(
+            entries: AIRecommendationProvider.entries(from: list, privacySnapshot: snapshot),
+            store: store
+        ).cards
             .map { $0.recommended(because: reasons[$0.id]) }
     }
 

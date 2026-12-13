@@ -642,7 +642,9 @@ struct HomeSectionForm: View {
         if draft.binding == .aiRecommendations {
             // The stored list, as the home draws it; the preview never asks the AI service.
             AIRecommendationRow(section: HomeSection(layout: draft.layout, binding: .aiRecommendations),
-                                title: localized("AI 推薦"), canGenerate: false, open: { _, _ in })
+                                title: localized("AI 推薦"), canGenerate: false,
+                                privacySnapshot: PrivacySettingsStore.shared.bookPrivacySnapshot,
+                                open: { _, _ in })
         } else if !preview.isReady {
             ProgressView().frame(maxWidth: .infinity)
         } else if let group = preview.groups(in: nil, languages: aggregation.readingLanguages).first,

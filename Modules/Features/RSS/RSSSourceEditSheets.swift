@@ -37,78 +37,80 @@ struct EditRSSSourceSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section(header: Text(localized("來源名稱")).foregroundStyle(DSColor.textSecondary)) {
-                    TextField(localized("來源名稱"), text: $name)
-                }
-                .interfaceSectionSurface()
-
-                Section(header: Text(localized("RSS 網址")).foregroundStyle(DSColor.textSecondary)) {
-                    TextField("https://", text: $url)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onChange(of: url) { _, _ in errorMessage = nil }
-                }
-                .interfaceSectionSurface()
-
-                Section(header: Text(localized("資料夾")).foregroundStyle(DSColor.textSecondary)) {
-                    Picker(localized("資料夾"), selection: $selectedFolderID) {
-                        Text(localized("無資料夾")).tag(Self.rootFolderID)
-                        ForEach(folders) { folder in
-                            Text(folder.name).tag(folder.id)
-                        }
-                    }
-                }
-                .interfaceSectionSurface()
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(.red)
+            PrivateContentLockGate(isLocked: PrivacySettingsStore.shared.isRSSSourceLocked(source)) {
+                Form {
+                    Section(header: Text(localized("來源名稱")).foregroundStyle(DSColor.textSecondary)) {
+                        TextField(localized("來源名稱"), text: $name)
                     }
                     .interfaceSectionSurface()
+
+                    Section(header: Text(localized("RSS 網址")).foregroundStyle(DSColor.textSecondary)) {
+                        TextField("https://", text: $url)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: url) { _, _ in errorMessage = nil }
+                    }
+                    .interfaceSectionSurface()
+
+                    Section(header: Text(localized("資料夾")).foregroundStyle(DSColor.textSecondary)) {
+                        Picker(localized("資料夾"), selection: $selectedFolderID) {
+                            Text(localized("無資料夾")).tag(Self.rootFolderID)
+                            ForEach(folders) { folder in
+                                Text(folder.name).tag(folder.id)
+                            }
+                        }
+                    }
+                    .interfaceSectionSurface()
+
+                    if let errorMessage {
+                        Section {
+                            Text(errorMessage)
+                                .foregroundStyle(.red)
+                        }
+                        .interfaceSectionSurface()
+                    }
                 }
-            }
-            .softScrollEdges()
-            .navigationTitle(localized("編輯訂閱"))
-            .toolbarTitleDisplayMode(.inline)
-            .themedAppSurface(for: .rss)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
+                .softScrollEdges()
+                .navigationTitle(localized("編輯訂閱"))
+                .toolbarTitleDisplayMode(.inline)
+                .themedAppSurface(for: .rss)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Label(localized("取消"), systemImage: "xmark")
+                                .labelStyle(.iconOnly)
+                        }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Task { await save() }
+                        } label: {
+                            Label(localized("儲存"), systemImage: "checkmark")
+                                .labelStyle(.iconOnly)
+                        }
+                        .disabled(!canSave)
+                    }
+                }
+                .disabled(isSaving)
+                .overlay {
+                    if isSaving {
+                        ProgressView(localized("正在驗證網址…"))
+                            .padding()
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+                .alert(localized("無法解析此網址"), isPresented: $showUnreachableConfirm) {
+                    Button(localized("仍要儲存"), role: .destructive) {
+                        commit()
                         dismiss()
-                    } label: {
-                        Label(localized("取消"), systemImage: "xmark")
-                            .labelStyle(.iconOnly)
                     }
+                    Button(localized("取消"), role: .cancel) {}
+                } message: {
+                    Text(localized("此 RSS 網址無法取得內容，是否仍要儲存？"))
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await save() }
-                    } label: {
-                        Label(localized("儲存"), systemImage: "checkmark")
-                            .labelStyle(.iconOnly)
-                    }
-                    .disabled(!canSave)
-                }
-            }
-            .disabled(isSaving)
-            .overlay {
-                if isSaving {
-                    ProgressView(localized("正在驗證網址…"))
-                        .padding()
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                }
-            }
-            .alert(localized("無法解析此網址"), isPresented: $showUnreachableConfirm) {
-                Button(localized("仍要儲存"), role: .destructive) {
-                    commit()
-                    dismiss()
-                }
-                Button(localized("取消"), role: .cancel) {}
-            } message: {
-                Text(localized("此 RSS 網址無法取得內容，是否仍要儲存？"))
             }
         }
     }
@@ -276,12 +278,28 @@ struct RSSOrganizeSheet: View {
         }
     }
 
+    private func authorizeSourceEdit(_ source: RSSSource) {
+        let privacy = PrivacySettingsStore.shared
+        guard privacy.isRSSSourceLocked(source) else {
+            sourceToEdit = source
+            return
+        }
+        Task {
+            let outcome = await privacy.authorizeUnprotectIfNeeded(reason: localized("驗證身份以存取私密內容"))
+            if outcome == .authenticated { sourceToEdit = source }
+        }
+    }
+
     private func sourceRow(_ source: RSSSource) -> some View {
         Button {
-            sourceToEdit = source
+            authorizeSourceEdit(source)
         } label: {
             HStack(spacing: 12) {
-                RSSFaviconView(source: source, size: 24)
+                RSSFaviconView(
+                    source: source,
+                    size: 24,
+                    isLocked: PrivacySettingsStore.shared.isRSSSourceLocked(source)
+                )
                     .frame(width: 28, height: 28)
 
                 VStack(alignment: .leading, spacing: 2) {

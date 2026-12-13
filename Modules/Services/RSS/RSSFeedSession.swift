@@ -60,7 +60,7 @@ final class RSSFeedSession {
         let key = key?.trimmingCharacters(in: .whitespacesAndNewlines)
         let query = key?.isEmpty == false ? key : nil
         if isLoading, selectedEntry == entry, searchKey == query,
-           activeRevision == store.configurationRevision, task?.isCancelled != true { return }
+           activeRevision == store.runtimeRevision(for: sourceID), task?.isCancelled != true { return }
         cancel()
         selectedEntry = entry
         searchKey = query
@@ -107,8 +107,10 @@ final class RSSFeedSession {
         guard !isLoading, let source = store.source(id: sourceID), let ticket = store.requestTicket(for: sourceID) else { return }
         generation &+= 1
         let id = generation
-        let resolvedEntries = entryOverrides ?? (entries.isEmpty || activeRevision != store.configurationRevision ? nil : entries)
-        activeRevision = store.configurationRevision
+        let runtimeRev = store.runtimeRevision(for: sourceID)
+        let privacyModeAtRequestStart = request.key != nil && store.isPrivacyModeActive
+        let resolvedEntries = entryOverrides ?? (entries.isEmpty || activeRevision != runtimeRev ? nil : entries)
+        activeRevision = runtimeRev
         isLoading = true
         failedRequest = request
         error = nil
@@ -123,7 +125,9 @@ final class RSSFeedSession {
                                      resolveEntry: resolvesEntry, resolvedEntries: resolvedEntries)
             guard let self, id == self.generation else { return }
             defer { self.isLoading = false; self.task = nil }
-            guard !Task.isCancelled, store.accepts(ticket), store.source(id: source.id) == source else {
+            guard !Task.isCancelled, store.accepts(ticket),
+                  let latestSource = store.source(id: source.id),
+                  latestSource.matchesRuntimeContract(of: source) else {
                 self.wasCancelled = true
                 self.failedRequest = request
                 return
@@ -145,7 +149,8 @@ final class RSSFeedSession {
             }
             let resultScope = fetcher.listPage?.scope ?? .feed
             guard RSSFeedRefreshService.apply(fetcher, source: source, ticket: ticket, store: store,
-                                               scope: resultScope, append: request.append) else { return }
+                                               scope: resultScope, append: request.append,
+                                               privacyModeAtRequestStart: privacyModeAtRequestStart) else { return }
             self.scope = resultScope
             self.failedRequest = nil
             self.currentPage = request.page

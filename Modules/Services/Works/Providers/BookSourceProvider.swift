@@ -12,15 +12,18 @@ final class BookSourceProvider: HomeSectionProviding {
     private let firstPages: DiscoverFirstPages
     typealias SourceModeMarkers = @Sendable (BookSource) -> [String]
     private let modeMarkers: SourceModeMarkers
+    private let privacy: PrivacySettingsStore
     nonisolated static let storedModeMarkers: SourceModeMarkers = {
         OnlineBookContentInference.sourceRuntimeModeMarkers(for: $0)
     }
 
     init(source: BookSource, firstPages: DiscoverFirstPages,
-         modeMarkers: @escaping SourceModeMarkers = storedModeMarkers) {
+         modeMarkers: @escaping SourceModeMarkers = storedModeMarkers,
+         privacy: PrivacySettingsStore = .shared) {
         self.source = source
         self.firstPages = firstPages
         self.modeMarkers = modeMarkers
+        self.privacy = privacy
     }
 
     /// A provider with a first-page fetcher and a queue of its own, for tests.
@@ -28,10 +31,12 @@ final class BookSourceProvider: HomeSectionProviding {
         source: BookSource,
         pageLoader: SectionPageLoader,
         primeCookies: @escaping DiscoverFirstPages.PrimeCookies,
-        modeMarkers: @escaping SourceModeMarkers = storedModeMarkers
+        modeMarkers: @escaping SourceModeMarkers = storedModeMarkers,
+        privacy: PrivacySettingsStore = .shared
     ) {
         self.init(source: source, firstPages: DiscoverFirstPages(pageLoader: pageLoader, primeCookies: primeCookies,
-                                                                 lanes: DiscoverRequestLanes()), modeMarkers: modeMarkers)
+                                                                 lanes: DiscoverRequestLanes()),
+                  modeMarkers: modeMarkers, privacy: privacy)
     }
 
     var instance: SourceInstanceKey { SourceInstanceKey(type: .bookSource, id: source.bookSourceUrl) }
@@ -42,7 +47,7 @@ final class BookSourceProvider: HomeSectionProviding {
     var rateLimit: String? { BookSourceManifest.rateLimit(of: source) }
 
     func loadPolicy(for section: HomeSection) -> SectionLoadPolicy? {
-        if case .latest = section.binding, PrivacySettingsStore.shared.isBookSourcePrivate(source) {
+        guard !privacy.isBookSourcePrivate(source) else {
             return nil
         }
         return category(for: section) == nil ? nil : .serialPerSource

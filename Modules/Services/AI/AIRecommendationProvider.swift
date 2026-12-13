@@ -37,8 +37,16 @@ final class AIRecommendationProvider: HomeSectionProviding {
     /// Each work as a data-only item that opens 作品詳情: Open Library's record when it matched,
     /// otherwise one of its own. The title and author are the ones the AI gave; the cover is
     /// Open Library's, else the one the reader's book sources gave (`Entry.shownCover`).
-    static func entries(from list: AIRecommendationList) -> [CollectionEntry] {
-        list.entries.map { entry in
+    static func entries(from list: AIRecommendationList, privacy: PrivacySettingsStore = .shared) -> [CollectionEntry] {
+        entries(from: list, privacySnapshot: privacy.bookPrivacySnapshot)
+    }
+
+    static func entries(
+        from list: AIRecommendationList,
+        privacySnapshot: PrivacySettingsStore.BookPrivacySnapshot
+    ) -> [CollectionEntry] {
+        list.entries.compactMap { entry in
+            guard !privacySnapshot.isWorkHidden(title: entry.work.title, author: entry.work.author) else { return nil }
             let record = record(for: entry)
             let summary = WorkSummary(title: entry.work.title, authors: [entry.work.author],
                                       cover: entry.shownCover ?? .generated(seed: entry.work.title), blurb: entry.blurb,
@@ -48,8 +56,16 @@ final class AIRecommendationProvider: HomeSectionProviding {
     }
 
     /// Each work's reason by its record's key (AI 推薦 8e); a blank one is left out.
-    static func reasons(from list: AIRecommendationList) -> [SourceItemKey: String] {
+    static func reasons(from list: AIRecommendationList, privacy: PrivacySettingsStore = .shared) -> [SourceItemKey: String] {
+        reasons(from: list, privacySnapshot: privacy.bookPrivacySnapshot)
+    }
+
+    static func reasons(
+        from list: AIRecommendationList,
+        privacySnapshot: PrivacySettingsStore.BookPrivacySnapshot
+    ) -> [SourceItemKey: String] {
         list.entries.reduce(into: [:]) { reasons, entry in
+            guard !privacySnapshot.isWorkHidden(title: entry.work.title, author: entry.work.author) else { return }
             let reason = entry.work.reason.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !reason.isEmpty else { return }
             let key = record(for: entry).key

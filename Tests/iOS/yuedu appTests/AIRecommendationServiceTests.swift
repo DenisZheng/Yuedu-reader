@@ -32,8 +32,9 @@ struct AIRecommendationServiceTests {
 
     private func service(provider: ScriptedProvider, resolver: StubResolver? = nil, lookup: Bool = false,
                          store: AIRecommendationStore? = nil, covers: StubCoverProvider? = nil,
+                         privacy: PrivacySettingsStore = .shared,
                          genres: [String: Double] = ["科幻": 1, "懸疑": 0.4]) -> AIRecommendationService {
-        AIRecommendationService(store: store ?? AIRecommendationStore(directory: directory),
+        AIRecommendationService(store: store ?? AIRecommendationStore(directory: directory), privacy: privacy,
                                 activeService: { .success(.init(provider: provider, name: "我的服務")) },
                                 resolver: resolver ?? StubResolver(), lookupEnabled: { lookup },
                                 coverProviders: { covers.map { [$0] as [any MetadataFillProvider] } ?? [] }, genres: { genres },
@@ -63,6 +64,35 @@ struct AIRecommendationServiceTests {
         let genres = try #require(sent["genres"] as? [[String: Any]])
         #expect(genres.map { $0["name"] as? String } == ["科幻", "懸疑"])
         #expect(provider.requests.count == 1)
+    }
+
+    @Test("隐私模式阻止新推荐；请求进行中开启隐私模式也不保存结果")
+    func privacyModeDoesNotPersistRecommendations() async throws {
+        let suiteName = "yuedu.test.aiPrivacy.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let privacy = PrivacySettingsStore(defaults: defaults)
+        let store = AIRecommendationStore(directory: directory)
+        let old = AIRecommendationList(entries: [.init(work: .init(title: "旧推荐", author: "作者", reason: ""))],
+                                       generatedAt: Date(timeIntervalSince1970: 1), service: "旧服务", model: "m")
+        store.save(old)
+        let provider = ScriptedProvider(reply: Self.answer, beforeReply: {
+            await MainActor.run { privacy.isPrivacyModeActive = true }
+        })
+        let subject = service(provider: provider, store: store, privacy: privacy)
+        subject.generate(shelf: shelf(opened: 2))
+        await subject.wait()
+
+        #expect(provider.requests.count == 1)
+        #expect(store.list == old)
+        #expect(store.revision == 1)
+        #expect(subject.state == .idle)
+
+        subject.generate(shelf: shelf(opened: 2))
+        await subject.wait()
+        #expect(provider.requests.count == 1)
+        #expect(store.list == old)
     }
 
     @Test("keeps the works not on the shelf, with the service and model")
@@ -314,15 +344,18 @@ struct AIRecommendationServiceTests {
         let defaultModel = "scripted-model"
         private let reply: String
         private let error: Error?
+        private let beforeReply: (@Sendable () async -> Void)?
         private(set) var requests: [LLMGenerationRequest] = []
 
-        init(reply: String, error: Error? = nil) {
+        init(reply: String, error: Error? = nil, beforeReply: (@Sendable () async -> Void)? = nil) {
             self.reply = reply
             self.error = error
+            self.beforeReply = beforeReply
         }
 
         func generate(_ request: LLMGenerationRequest, model: String?) async throws -> LLMRawResponse {
             requests.append(request)
+            await beforeReply?()
             if let error { throw error }
             return LLMRawResponse(content: reply, provider: identifier, model: defaultModel, finishReason: "stop")
         }

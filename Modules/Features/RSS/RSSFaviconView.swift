@@ -5,6 +5,7 @@ import CryptoKit
 struct RSSFaviconView: View {
     let source: RSSSource
     var size: CGFloat = 28
+    var isLocked: Bool = false
 
     @State private var image: UIImage?
     @State private var loadKey = ""
@@ -41,12 +42,18 @@ struct RSSFaviconView: View {
             source.id,
             source.url,
             source.homepageURL ?? "",
-            source.displayFaviconURL ?? ""
+            source.displayFaviconURL ?? "",
+            isLocked ? "locked" : "open"
         ].joined(separator: "|")
     }
 
     @MainActor
     private func loadFavicon() async {
+        guard !isLocked else {
+            image = nil
+            loadKey = ""
+            return
+        }
         let key = faviconLoadKey
         guard loadKey != key else { return }
         loadKey = key

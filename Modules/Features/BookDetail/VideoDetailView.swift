@@ -890,19 +890,13 @@ struct VideoDetailView: View {
             book.audioChapterIndex = chapterIndex
             player = .transient(book)
             // Watched without being shelved: only its name stays, for 搜索's 最近閱讀.
-            if PrivacySettingsStore.shared.shouldRecordReadingHistory(
-                sourceURL: source.bookSourceUrl,
-                sourceGroup: source.bookSourceGroup,
+            OffShelfReadRecords.recordIfAllowed(
                 title: book.title,
-                author: book.author
-            ) {
-                OffShelfReadRecords.record(
-                    title: book.title,
-                    author: book.author,
-                    coverUrl: displayCoverUrl,
-                    sourceKey: source.bookSourceUrl
-                )
-            }
+                author: book.author,
+                coverUrl: displayCoverUrl,
+                sourceURL: source.bookSourceUrl,
+                sourceGroup: source.bookSourceGroup
+            )
         }
     }
 }

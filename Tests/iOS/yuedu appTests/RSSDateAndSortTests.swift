@@ -17,8 +17,8 @@ struct RSSDateAndSortTests {
         return comps.date!
     }
 
-    @Test("混合文本日期可提取可信日期并保留原始展示文本")
-    func mixedDateParsesAndPreservesRawDisplay() throws {
+    @Test("混合文本日期保留时区并保留原始展示文本，拒绝非法日期")
+    func mixedDateParsesWithTimeZoneAndRejectsInvalidDates() throws {
         let now = makeDate(2026, 11, 27, 16, 0)
         let raw = "📆2026-11-27  ⏱️3"
         let parsed = try #require(RSSDateParser.parse(raw, now: now, calendar: fixedCalendar))
@@ -28,6 +28,35 @@ struct RSSDateAndSortTests {
         let display = RSSDateParser.displayText(pubDate: parsed, pubDateText: raw, fetchedAt: now,
                                                 now: now, calendar: fixedCalendar, locale: Locale(identifier: "zh_Hant"))
         #expect(display == raw)
+
+        // 带时区的混合时间戳与纯时间戳必须解析为同一时刻，不能按东八区偏移 8 小时
+        let pureUTC = try #require(RSSDateParser.parse("2026-11-27T12:00:00Z", now: now, calendar: fixedCalendar))
+        let mixedUTC = try #require(RSSDateParser.parse("📆2026-11-27T12:00:00Z  ⏱️5", now: now, calendar: fixedCalendar))
+        #expect(abs(pureUTC.timeIntervalSince(mixedUTC)) < 0.001)
+
+        // 非法日历日期与越界小时必须返回 nil，不得归一化进位
+        #expect(RSSDateParser.parse("2026年2月30日", now: now, calendar: fixedCalendar) == nil)
+        #expect(RSSDateParser.parse("2026-02-30", now: now, calendar: fixedCalendar) == nil)
+        #expect(RSSDateParser.parse("昨天 25:45", now: now, calendar: fixedCalendar) == nil)
+    }
+
+    @Test("普通 RSS Feed 主解析路径使用统一日期解析器并保留 pubDateText")
+    func standardRSSFeedMainParserUsesUnifiedDateParser() throws {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Standard Feed</title>
+        <item>
+            <title>CJK Date Entry</title>
+            <link>https://example.invalid/post/1</link>
+            <pubDate>📆2026-11-27T12:00:00Z  ⏱️2</pubDate>
+        </item>
+        </channel></rss>
+        """
+        let feed = try #require(RSSFeedParser.parse(data: Data(xml.utf8), url: "https://example.invalid/feed.xml"))
+        let parsedItem = try #require(feed.items.first)
+        let item = RSSItem(from: parsedItem, sourceId: "src-1")
+        #expect(item.pubDate != nil)
+        #expect(item.pubDateText == "📆2026-11-27T12:00:00Z  ⏱️2")
     }
 
     @Test("相对日期与中文日期可正常解析并按今天/昨天/今年/跨年格式化")
@@ -96,7 +125,7 @@ struct RSSDateAndSortTests {
         try await store.flushPersistence()
     }
 
-    @Test("源内排序按分页全部条目统一重排，无日期条目置于末尾并持久记忆")
+    @Test("源内排序按分页全部条目统一重排，切换排序不影响在途请求提交并持久记忆")
     func sourceArticleSortingAcrossPagesAndPersistence() async throws {
         let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -142,13 +171,69 @@ struct RSSDateAndSortTests {
                 ["Oldest", "Middle", "Newest", "Undated 1", "Undated 2"])
 
         let revBefore = store.runtimeRevision(for: ruleSource.id)
+        let ticket = try #require(store.requestTicket(for: ruleSource.id))
+        let snapshotBeforeSort = try #require(store.source(id: ruleSource.id))
         store.setArticleSortOrder(.newestFirst, for: ruleSource.id)
+        let snapshotAfterSort = try #require(store.source(id: ruleSource.id))
         #expect(store.runtimeRevision(for: ruleSource.id) == revBefore)
-        #expect(store.source(id: ruleSource.id)?.effectiveArticleSortOrder == .newestFirst)
+        #expect(store.accepts(ticket))
+        #expect(snapshotAfterSort.matchesRuntimeContract(of: snapshotBeforeSort))
+        #expect(snapshotAfterSort.effectiveArticleSortOrder == .newestFirst)
         try await store.flushPersistence()
 
         let reloaded = RSSStore(storageDirectory: directory)
         #expect(reloaded.source(id: ruleSource.id)?.effectiveArticleSortOrder == .newestFirst)
+    }
+
+    @Test("分页请求在途时切换排序方式不会丢弃响应")
+    func switchingSortOrderDuringInFlightPaginationPreservesResponse() async throws {
+        let host = "rss-sort-inflight-\(UUID().uuidString.lowercased()).invalid"
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let session = RSSPageFixtureProtocol.makeSession()
+        let page1JSON = #"{"items":[{"id":"1","title":"Page1","date":"2026-11-20 10:00:00"}],"next":"/page/2"}"#
+        let page2JSON = #"{"items":[{"id":"2","title":"Page2","date":"2026-11-25 10:00:00"}]}"#
+        let (stream, continuation) = AsyncStream<URLRequest>.makeStream()
+        RSSPageFixtureProtocol.serve(host: host, sequences: [
+            "/page/1": [.init(body: Data(page1JSON.utf8), contentType: "application/json")],
+            "/page/2": [.init(body: Data(page2JSON.utf8), contentType: "application/json", held: true)]
+        ], events: continuation)
+        defer {
+            continuation.finish()
+            RSSPageFixtureProtocol.release(host: host)
+            session.invalidateAndCancel()
+            RSSPageFixtureProtocol.remove(host: host)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let store = RSSStore(storageDirectory: directory)
+        var source = RSSSource(name: "Paged Source", url: "https://\(host)/page/1")
+        source.importedFromLegado = true
+        source.ruleArticles = "$.items[*]"
+        source.ruleTitle = "$.title"
+        source.ruleLink = "/item/{{$.id}}"
+        source.rulePubDate = "$.date"
+        source.ruleNextPage = "$.next"
+        store.addSource(source)
+
+        let feedSession = RSSFeedSession(source: source, store: store, session: session, resolvesEntry: false)
+        await feedSession.refresh()
+        #expect(feedSession.currentPage == 1)
+        #expect(feedSession.canLoadMore)
+
+        let nextPageTask = Task { await feedSession.nextPage() }
+        // 等待第 2 页请求真正发出后，在途切换排序方式，再放行响应
+        for await request in stream where request.url?.path == "/page/2" {
+            store.setArticleSortOrder(.newestFirst, for: source.id)
+            RSSPageFixtureProtocol.release(host: host)
+            break
+        }
+        await nextPageTask.value
+
+        #expect(!feedSession.wasCancelled)
+        #expect(feedSession.currentPage == 2)
+        let titles = store.articles(for: source.id, scope: feedSession.scope, sortOrder: .newestFirst).map(\.title)
+        #expect(titles == ["Page2", "Page1"])
+        try await store.flushPersistence()
     }
 
     @Test("源更新导入保留本地排序偏好")

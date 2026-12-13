@@ -9,14 +9,23 @@ final class BackgroundPrivacyShield {
     private static let shieldTag = 0x5955_4544 // "YUED"
     private(set) var isShowing = false
 
-    /// 供单元测试和场景切换共用：生物识别系统弹窗期间不误触发遮罩。
+    /// 供单元测试和场景切换共用：生物识别弹窗引起的 inactive 不误触发遮罩，但真正进入 background 必须遮罩。
     nonisolated static func shouldCover(
         scenePhase: ScenePhase,
         hidePreviewEnabled: Bool,
         isAuthenticating: Bool
     ) -> Bool {
-        guard hidePreviewEnabled, !isAuthenticating else { return false }
-        return scenePhase != .active
+        guard hidePreviewEnabled else { return false }
+        switch scenePhase {
+        case .active:
+            return false
+        case .inactive:
+            return !isAuthenticating
+        case .background:
+            return true
+        @unknown default:
+            return true
+        }
     }
 
     func update(
@@ -72,8 +81,9 @@ final class BackgroundPrivacyShield {
         effectView.isAccessibilityElement = false
 
         let icon = UIImageView(image: UIImage(systemName: "lock.shield.fill"))
-        icon.tintColor = .secondaryLabel
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 40, weight: .regular)
+        icon.tintColor = DSUIColor.textSecondary
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .largeTitle)
+        icon.adjustsImageSizeForAccessibilityContentSizeCategory = true
         icon.translatesAutoresizingMaskIntoConstraints = false
         effectView.contentView.addSubview(icon)
         NSLayoutConstraint.activate([

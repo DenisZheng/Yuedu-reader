@@ -47,125 +47,42 @@ struct RSSArticleReaderView: View {
     }
 
     var body: some View {
+        let locked = isPrivateLocked
         Group {
             if let article {
-                PrivateContentLockGate(isLocked: isPrivateLocked) {
-                    Group {
-                        if let source, article.contentType == .image || article.contentType == .video {
-                            RSSTypedArticleView(article: article, source: source, owner: store)
-                        } else if let target = ruleTarget(for: article), let source {
-                            RSSSourcePageWebView(source: source, target: target, error: $rulePageError, loading: $originalPageLoading, owner: store,
-                                                 findRequestID: $findRequestID, restoreScrollY: article.readerScrollY,
-                                                 onScrollYChange: { store.updateReaderScrollY(articleId: article.id, scrollY: $0) }, article: article,
-                                                 onAction: { try webActions.receive($0, source: source, owner: store) },
-                                                 isActive: isReaderVisible && selectedURL == nil && pendingShare == nil)
-                                .id(rulePageReloadID)
-                                .overlay(alignment: .top) {
-                                    if originalPageLoading { ProgressView().padding(DSSpacing.md) }
-                                    if let message = rulePageError ?? fullTextError {
-                                        Text(message).font(DSFont.footnote).padding(DSSpacing.md).background(DSColor.surface)
-                                    }
-                                }
-                        } else {
-                            RSSArticleWebReaderView(
-                                document: document(for: article),
-                                restoreScrollY: article.readerScrollY,
-                                findRequestID: $findRequestID,
-                                onScrollYChange: { scrollY in
-                                    store.updateReaderScrollY(articleId: article.id, scrollY: scrollY)
-                                },
-                                onOpenLink: { route in open(route) }
-                            )
+                PrivateContentLockGate(isLocked: locked) {
+                    articleContent(article)
+                        .ignoresSafeArea(.container, edges: .bottom)
+                        .navigationTitle(navigationTitle(for: article))
+                        .toolbar {
+                            articleToolbar(for: article)
                         }
-                    }
+                        .task(id: article.id) {
+                            store.markRead(articleId: article.id, isRead: true)
+                            guard article.contentType != .image, article.contentType != .video else { return }
+                            await loadFullTextIfNeeded(article)
+                        }
+                        .task(id: sourceFaviconLoadKey(for: article)) {
+                            await loadSourceFaviconURLs()
+                        }
+                        .sheet(item: $pendingShare) { export in
+                            ShareExportSheet(export: export)
+                        }
+                        .sheet(item: $selectedURL) { url in
+                            SafariView(url: url)
+                        }
                 }
-                .ignoresSafeArea(.container, edges: .bottom)
-                .navigationTitle(navigationTitle(for: article))
+                .navigationTitle(locked ? localized("私密內容") : navigationTitle(for: article))
                 .toolbarTitleDisplayMode(.inline)
                 .pageBackgroundToolbar(for: .rss)
                 .hidesRootTabBar()
-                .toolbar {
-                    ToolbarItemGroup(placement: .navigationBarTrailing) {
-                        Button {
-                            store.toggleFavorite(articleId: article.id)
-                        } label: {
-                            Label(
-                                article.isFavorite ? localized("取消收藏") : localized("收藏"),
-                                systemImage: article.isFavorite ? "star.fill" : "star"
-                            )
-                        }
-
-                        Button {
-                            findRequestID = UUID()
-                        } label: {
-                            Label(localized("搜尋文章"), systemImage: "magnifyingglass")
-                        }
-
-                        Menu {
-                            if let media = article.media, !media.isEmpty, let source {
-                                Section(localized("附件")) {
-                                    ForEach(media) { attachment in
-                                        Button {
-                                            if attachment.kind == .image {
-                                                let base = URL(string: article.link) ?? source.articleLinkBaseURL
-                                                webActions.destination = .init(target: .photo(source, attachment.url, base, false, nil))
-                                            } else if attachment.kind == .other {
-                                                open(RSSLinkRoute.route(attachment.url, relativeTo: source.articleLinkBaseURL))
-                                            } else {
-                                                webActions.playMedia(attachment, article: article, source: source, owner: store)
-                                            }
-                                        } label: {
-                                            Label(attachmentTitle(attachment), systemImage: attachment.kind == .image ? "photo" : attachment.kind == .audio ? "waveform" : attachment.kind == .other ? "paperclip" : "play.rectangle")
-                                        }
-                                        .accessibilityIdentifier("rss.attachment." + String(attachment.kind.rawValue))
-                                    }
-                                }
-                            }
-                            if rulePageError != nil {
-                                Button(localized("重試")) { rulePageReloadID = UUID() }
-                            }
-                            if fullTextError != nil || article.fullTextIsPartial == true {
-                                Button(localized("重試")) { Task { await loadFullTextIfNeeded(article) } }
-                            }
-                            Button {
-                                toggleReaderMode()
-                            } label: {
-                                Label(readerModeToggleTitle, systemImage: readerModeToggleIcon)
-                            }
-
-                            let articleRoute = linkRoute(for: article)
-                            if let url = articleRoute.url {
-                                MenuShareRow(
-                                    label: localized("分享"),
-                                    makeExport: {
-                                        PendingShareExport(
-                                            title: localized("分享"),
-                                            name: article.title,
-                                            item: url
-                                        )
-                                    },
-                                    onHandoff: { pendingShare = $0 }
-                                )
-
-                                Button {
-                                    open(articleRoute)
-                                } label: {
-                                    Label(localized("原文"), systemImage: "safari")
-                                }
-                            }
-                        } label: {
-                            Label(localized("更多"), systemImage: "ellipsis")
-                                .labelStyle(.iconOnly)
-                        }
+                .onChange(of: locked) { _, isNowLocked in
+                    if isNowLocked {
+                        selectedURL = nil
+                        pendingShare = nil
+                        webActions.destination = nil
+                        webActions.cancelPending()
                     }
-                }
-                .task(id: article.id) {
-                    store.markRead(articleId: article.id, isRead: true)
-                    guard article.contentType != .image, article.contentType != .video else { return }
-                    await loadFullTextIfNeeded(article)
-                }
-                .task(id: sourceFaviconLoadKey(for: article)) {
-                    await loadSourceFaviconURLs()
                 }
             } else {
                 ContentUnavailableView {
@@ -178,11 +95,112 @@ struct RSSArticleReaderView: View {
         .modifier(RSSWebActionPresentation(router: webActions, owner: store))
         .onAppear { isReaderVisible = true }
         .onDisappear { isReaderVisible = false; webActions.cancelPending() }
-        .sheet(item: $pendingShare) { export in
-            ShareExportSheet(export: export)
+    }
+
+    @ViewBuilder
+    private func articleContent(_ article: RSSArticleRecord) -> some View {
+        if let source, article.contentType == .image || article.contentType == .video {
+            RSSTypedArticleView(article: article, source: source, owner: store)
+        } else if let target = ruleTarget(for: article), let source {
+            RSSSourcePageWebView(source: source, target: target, error: $rulePageError, loading: $originalPageLoading, owner: store,
+                                 findRequestID: $findRequestID, restoreScrollY: article.readerScrollY,
+                                 onScrollYChange: { store.updateReaderScrollY(articleId: article.id, scrollY: $0) }, article: article,
+                                 onAction: { try webActions.receive($0, source: source, owner: store) },
+                                 isActive: isReaderVisible && selectedURL == nil && pendingShare == nil)
+                .id(rulePageReloadID)
+                .overlay(alignment: .top) {
+                    if originalPageLoading { ProgressView().padding(DSSpacing.md) }
+                    if let message = rulePageError ?? fullTextError {
+                        Text(message).font(DSFont.footnote).padding(DSSpacing.md).background(DSColor.surface)
+                    }
+                }
+        } else {
+            RSSArticleWebReaderView(
+                document: document(for: article),
+                restoreScrollY: article.readerScrollY,
+                findRequestID: $findRequestID,
+                onScrollYChange: { scrollY in
+                    store.updateReaderScrollY(articleId: article.id, scrollY: scrollY)
+                },
+                onOpenLink: { route in open(route) }
+            )
         }
-        .sheet(item: $selectedURL) { url in
-            SafariView(url: url)
+    }
+
+    @ToolbarContentBuilder
+    private func articleToolbar(for article: RSSArticleRecord) -> some ToolbarContent {
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            Button {
+                store.toggleFavorite(articleId: article.id)
+            } label: {
+                Label(
+                    article.isFavorite ? localized("取消收藏") : localized("收藏"),
+                    systemImage: article.isFavorite ? "star.fill" : "star"
+                )
+            }
+
+            Button {
+                findRequestID = UUID()
+            } label: {
+                Label(localized("搜尋文章"), systemImage: "magnifyingglass")
+            }
+
+            Menu {
+                if let media = article.media, !media.isEmpty, let source {
+                    Section(localized("附件")) {
+                        ForEach(media) { attachment in
+                            Button {
+                                if attachment.kind == .image {
+                                    let base = URL(string: article.link) ?? source.articleLinkBaseURL
+                                    webActions.destination = .init(target: .photo(source, attachment.url, base, false, nil))
+                                } else if attachment.kind == .other {
+                                    open(RSSLinkRoute.route(attachment.url, relativeTo: source.articleLinkBaseURL))
+                                } else {
+                                    webActions.playMedia(attachment, article: article, source: source, owner: store)
+                                }
+                            } label: {
+                                Label(attachmentTitle(attachment), systemImage: attachment.kind == .image ? "photo" : attachment.kind == .audio ? "waveform" : attachment.kind == .other ? "paperclip" : "play.rectangle")
+                            }
+                            .accessibilityIdentifier("rss.attachment." + String(attachment.kind.rawValue))
+                        }
+                    }
+                }
+                if rulePageError != nil {
+                    Button(localized("重試")) { rulePageReloadID = UUID() }
+                }
+                if fullTextError != nil || article.fullTextIsPartial == true {
+                    Button(localized("重試")) { Task { await loadFullTextIfNeeded(article) } }
+                }
+                Button {
+                    toggleReaderMode()
+                } label: {
+                    Label(readerModeToggleTitle, systemImage: readerModeToggleIcon)
+                }
+
+                let articleRoute = linkRoute(for: article)
+                if let url = articleRoute.url {
+                    MenuShareRow(
+                        label: localized("分享"),
+                        makeExport: {
+                            PendingShareExport(
+                                title: localized("分享"),
+                                name: article.title,
+                                item: url
+                            )
+                        },
+                        onHandoff: { pendingShare = $0 }
+                    )
+
+                    Button {
+                        open(articleRoute)
+                    } label: {
+                        Label(localized("原文"), systemImage: "safari")
+                    }
+                }
+            } label: {
+                Label(localized("更多"), systemImage: "ellipsis")
+                    .labelStyle(.iconOnly)
+            }
         }
     }
 

@@ -54,6 +54,7 @@ struct RSSSmartFeedView: View {
     @State private var loadedKey: TimelineKey?
     @State private var timeline: RSSStore.Timeline?
     @State private var articles: [RSSArticleRecord] = []
+    @State private var dateDisplayTexts: [String: String] = [:]
     @State private var hasResults = false
 
     var body: some View {
@@ -87,7 +88,8 @@ struct RSSSmartFeedView: View {
                                     source: source,
                                     article: article,
                                     timeFormatter: timeFormatter,
-                                    owner: store
+                                    owner: store,
+                                    precomputedDateText: dateDisplayTexts[article.id]
                                 )
                             }
                             .buttonStyle(.plain)
@@ -140,8 +142,23 @@ struct RSSSmartFeedView: View {
         .task(id: search) {
             guard let timeline, search.timeline == key else { return }
             let matches = await search.filter.search(timeline.records, query: search.query)
+            let precomputed = await Task.detached(priority: .userInitiated) {
+                let now = Date()
+                var map: [String: String] = [:]
+                map.reserveCapacity(matches.count)
+                for item in matches {
+                    map[item.id] = RSSDateParser.displayText(
+                        pubDate: item.pubDate,
+                        pubDateText: item.pubDateText,
+                        fetchedAt: item.fetchedAt,
+                        now: now
+                    )
+                }
+                return map
+            }.value
             guard !Task.isCancelled, loadedKey == key, key.revision == store.sourceBrowseRevision else { return }
             articles = matches
+            dateDisplayTexts = precomputed
             hasResults = true
         }
         .toolbar {
@@ -224,12 +241,22 @@ struct RSSFeedView: View {
     @State private var selectedSortEntry: RSSSortEntry?
     @State private var selectedArticleID: String?
     @State private var handledLoadKey: LoadKey?
+    @State private var displayedArticles: [RSSArticleRecord] = []
+    @State private var dateDisplayTexts: [String: String] = [:]
     private struct PagePresentation: Identifiable {
         let id = UUID()
         var target: RSSOpenTarget
     }
     @State private var presentation: PagePresentation?
     @State private var autoOpenedWebPage = false
+
+    private struct DisplayKey: Equatable {
+        var revision: UInt64
+        var scope: RSSArticleScope
+        var sortOrder: RSSArticleSortOrder
+        var filter: RSSArticleTimelineFilter
+        var localQuery: String
+    }
 
     init(source: RSSSource, store: RSSStore = .shared, entries: [RSSSortEntry]? = nil, query: String? = nil, resolvesEntry: Bool = true) {
         self.source = source
@@ -267,9 +294,14 @@ struct RSSFeedView: View {
     private var supportsRemoteSearch: Bool {
         currentSource.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
-    private var articles: [RSSArticleRecord] {
-        let records = store.articles(for: source.id, scope: session.scope, sortOrder: currentSource.effectiveArticleSortOrder)
-        return filter.apply(to: records, query: supportsRemoteSearch ? "" : searchText)
+    private var displayKey: DisplayKey {
+        .init(
+            revision: store.sourceBrowseRevision,
+            scope: session.scope,
+            sortOrder: currentSource.effectiveArticleSortOrder,
+            filter: filter,
+            localQuery: supportsRemoteSearch ? "" : searchText
+        )
     }
     private var unreadCount: Int { store.unreadCount(for: source.id) }
 
@@ -279,8 +311,9 @@ struct RSSFeedView: View {
 
     var body: some View {
         let locked = isPrivateLocked
+        let currentDisplayKey = displayKey
         PrivateContentLockGate(isLocked: locked) {
-            RSSArticleCollection(articles: session.openTarget == nil ? articles : [], presentation: articlePresentation,
+            RSSArticleCollection(articles: session.openTarget == nil ? displayedArticles : [], presentation: articlePresentation,
                 header: { collectionHeader }, footer: { collectionFooter }, row: { articleButton($0) },
                 preloadDistance: currentSource.preload == true && articlePresentation == .masonry ? 5 : 1,
                 onNearEnd: { await session.preloadIfNeeded() })
@@ -294,6 +327,13 @@ struct RSSFeedView: View {
             RSSArticleReaderView(articleID: articleID, store: store)
         }
         .sheet(item: $presentation) { RSSSourcePageSheet(source: currentSource, target: $0.target, owner: store) }
+        .onChange(of: locked) { _, isNowLocked in
+            if isNowLocked {
+                presentation = nil
+                autoOpenedWebPage = false
+                session.cancel()
+            }
+        }
         .rssFeedSearchBarIfAvailable(searchText: $searchText)
         .onSubmit(of: .search) {
             if supportsRemoteSearch { submittedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -338,20 +378,68 @@ struct RSSFeedView: View {
                 }
             }
         }
+        .task(id: currentDisplayKey) {
+            let base = await store.scopedArticles(for: source.id, scope: currentDisplayKey.scope)
+            let sortOrder = currentDisplayKey.sortOrder
+            let activeFilter = currentDisplayKey.filter
+            let localQuery = currentDisplayKey.localQuery
+            let derived = await Task.detached(priority: .userInitiated) {
+                SourcePerfTrace.span("rss.feed.derive", "main=\(Thread.isMainThread) count=\(base.count)") {
+                    let ordered: [RSSArticleRecord]
+                    if sortOrder == .sourceOrder || base.count <= 1 {
+                        ordered = base
+                    } else {
+                        let indexed = base.enumerated().map { (offset: $0.offset, record: $0.element) }
+                        ordered = indexed.sorted { lhs, rhs in
+                            switch (lhs.record.pubDate, rhs.record.pubDate) {
+                            case let (l?, r?) where l != r:
+                                return sortOrder == .newestFirst ? l > r : l < r
+                            case (_?, nil):
+                                return true
+                            case (nil, _?):
+                                return false
+                            default:
+                                return lhs.offset < rhs.offset
+                            }
+                        }.map(\.record)
+                    }
+                    let filtered = activeFilter.apply(to: ordered, query: localQuery)
+                    let now = Date()
+                    var dateTexts: [String: String] = [:]
+                    dateTexts.reserveCapacity(filtered.count)
+                    for item in filtered {
+                        dateTexts[item.id] = RSSDateParser.displayText(
+                            pubDate: item.pubDate,
+                            pubDateText: item.pubDateText,
+                            fetchedAt: item.fetchedAt,
+                            now: now
+                        )
+                    }
+                    return (filtered, dateTexts)
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            displayedArticles = derived.0
+            dateDisplayTexts = derived.1
+        }
         .task(id: loadKey) {
             // 锁定时不触发网络请求，解锁后 loadKey 变化再自动加载。
             guard !loadKey.isPrivateLocked else { return }
             // 正文返回会再次启动 .task，但仍在同一次浏览会话内，不应重抓第 1 页。
             let key = loadKey
             guard key != handledLoadKey else { return }
-            let needsRefresh = handledLoadKey != nil || submittedSearch != nil || currentSource.usesLegadoRuntime || articles.isEmpty
+            let hasStored = await store.hasArticles(for: source.id, scope: session.scope)
+            let needsRefresh = handledLoadKey != nil || submittedSearch != nil || currentSource.usesLegadoRuntime || !hasStored
             handledLoadKey = key
             if needsRefresh { await refresh() }
         }
         .onChange(of: session.openTarget) { _, target in
             if !isPrivateLocked, let target, !autoOpenedWebPage { autoOpenedWebPage = true; show(target) }
         }
-        .onDisappear { session.cancel() }
+        .onDisappear {
+            session.cancel()
+            store.clearEphemeralSearchArticles(for: source.id)
+        }
     }
 
     @ViewBuilder private var collectionHeader: some View {
@@ -370,7 +458,7 @@ struct RSSFeedView: View {
 
             if let target = session.openTarget {
                 webPageSourceContent(target: target)
-            } else if articles.isEmpty {
+            } else if displayedArticles.isEmpty {
                 if session.isLoading {
                     ProgressView().frame(maxWidth: .infinity)
                         .listRowBackground(Color.clear)
@@ -398,7 +486,7 @@ struct RSSFeedView: View {
                 Button(localized("取消")) { session.cancel() }
                     .accessibilityIdentifier("rss.page.cancel")
                     .listRowBackground(Color.clear)
-            } else if !articles.isEmpty, let error = session.error {
+            } else if !displayedArticles.isEmpty, let error = session.error {
                 Section {
                     Button(localized("重試")) { Task { await session.retry() } }
                         .accessibilityIdentifier("rss.page.retry")
@@ -431,7 +519,8 @@ struct RSSFeedView: View {
             selectedArticleID = article.id
         } label: {
             RSSArticleRow(source: currentSource, article: article, timeFormatter: timeFormatter,
-                          owner: store, presentation: articlePresentation)
+                          owner: store, presentation: articlePresentation,
+                          precomputedDateText: dateDisplayTexts[article.id])
         }
         .accessibilityIdentifier("rss.article.\(article.id)")
         .buttonStyle(.plain)
@@ -550,6 +639,7 @@ struct RSSArticleRow: View {
     let timeFormatter: DateFormatter
     var owner: RSSStore? = nil
     var presentation: RSSArticlePresentation = .list
+    var precomputedDateText: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -660,7 +750,8 @@ struct RSSArticleRow: View {
     }
 
     private var dateDisplayText: String {
-        RSSDateParser.displayText(pubDate: article.pubDate, pubDateText: article.pubDateText, fetchedAt: article.fetchedAt)
+        if let precomputedDateText { return precomputedDateText }
+        return RSSDateParser.displayText(pubDate: article.pubDate, pubDateText: article.pubDateText, fetchedAt: article.fetchedAt)
     }
 }
 

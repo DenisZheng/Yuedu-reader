@@ -120,6 +120,7 @@ struct BookSourceRowActions {
     var pinToBottom: (BookSource) -> Void
     /// The announcement is the caller's, because only the row knows which pin it is dropping.
     var unpin: (BookSource, String) -> Void
+    var togglePrivate: (BookSource, Bool) -> Void
     var delete: (BookSource) -> Void
 }
 
@@ -138,6 +139,8 @@ struct BookSourceRow: View {
     let health: SourceValidationSummary?
     /// The group this row's 移動到分組 / 移出分組 act on — the one it is listed under.
     let groupScope: BookSourceRowGroupScope
+    var isPrivate: Bool = false
+    var isDirectlyPrivate: Bool = false
     let actions: BookSourceRowActions
 
     /// Leading slot for the 置頂／置底 pin icon, matching the old warning bar + checkbox
@@ -189,7 +192,7 @@ struct BookSourceRow: View {
                         .foregroundColor(source.enabled ? .primary : .secondary)
                         .lineLimit(1)
 
-                    if PrivacySettingsStore.shared.isBookSourcePrivate(source) {
+                    if isPrivate {
                         Image(systemName: "lock.fill")
                             .font(DSFont.fixed(size: 11))
                             .foregroundColor(DSColor.textSecondary)
@@ -292,14 +295,11 @@ struct BookSourceRow: View {
                     systemImage: isSelected ? "checkmark.circle.fill" : "checkmark.circle")
             }
             Button {
-                let privacy = PrivacySettingsStore.shared
-                let nextPrivate = !privacy.isBookSourceDirectlyPrivate(source.bookSourceUrl)
-                privacy.setBookSourcePrivate(nextPrivate, sourceURLs: [source.bookSourceUrl])
+                actions.togglePrivate(source, !isDirectlyPrivate)
             } label: {
-                let isPrivate = PrivacySettingsStore.shared.isBookSourceDirectlyPrivate(source.bookSourceUrl)
                 Label(
-                    localized(isPrivate ? "取消私密" : "設為私密"),
-                    systemImage: isPrivate ? "lock.open" : "lock.fill")
+                    localized(isDirectlyPrivate ? "取消私密" : "設為私密"),
+                    systemImage: isDirectlyPrivate ? "lock.open" : "lock.fill")
             }
             Divider()
             Button {
@@ -389,6 +389,9 @@ struct BookSourceRow: View {
     /// Selection is carried by the `.isSelected` trait instead, so it isn't said twice.
     private var accessibilityValue: String {
         var parts = [localized(source.enabled ? "已啟用" : "已停用")]
+        if isPrivate {
+            parts.append(localized("私密"))
+        }
         if let pin {
             parts.append(localized(pin == .top ? "已置頂" : "已置底"))
         }
@@ -424,6 +427,9 @@ struct BookSourceRow: View {
     private var rotorActions: some View {
         Button(localized(isSelected ? "取消選取" : "選取")) {
             actions.toggleSelection(source.id)
+        }
+        Button(localized(isDirectlyPrivate ? "取消私密" : "設為私密")) {
+            actions.togglePrivate(source, !isDirectlyPrivate)
         }
         Button(localized("查看詳情")) {
             actions.showInfo(source)
@@ -506,6 +512,7 @@ struct BookSourceGroupActions {
     /// 匯出該分組 — same first-level share hand-off as `BookSourceRowActions.export`.
     var export: (PendingShareExport<BookSourceExportFile>) -> Void
     var delete: (BookSourceRowGroup) -> Void
+    var togglePrivate: (BookSourceRowGroup, Bool) -> Void
     /// Looks the members up when an export actually runs.
     var resolveSources: ([UUID]) -> [BookSource]
 }
@@ -515,6 +522,7 @@ struct BookSourceGroupActions {
 struct BookSourceGroupHeaderRow: View {
     let group: BookSourceRowGroup
     let expanded: Bool
+    var isPrivate: Bool = false
     let actions: BookSourceGroupActions
 
     var body: some View {
@@ -533,8 +541,7 @@ struct BookSourceGroupHeaderRow: View {
                         .font(DSFont.toolbarIcon)
                         .foregroundStyle(DSColor.textPrimary)
                         .lineLimit(1)
-                    if !group.isPinGroup && group.id != BookSourceRowGroup.defaultGroupID,
-                       PrivacySettingsStore.shared.isBookSourceGroupPrivate(group.name) {
+                    if isPrivate {
                         Image(systemName: "lock.fill")
                             .font(DSFont.caption)
                             .foregroundColor(DSColor.textSecondary)
@@ -551,7 +558,10 @@ struct BookSourceGroupHeaderRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(group.name)，\(group.sourceIDs.count)")
-            .accessibilityValue(localized(expanded ? "已展開" : "已收合"))
+            .accessibilityValue({
+                let expandText = localized(expanded ? "已展開" : "已收合")
+                return isPrivate ? "\(localized("私密"))，\(expandText)" : expandText
+            }())
             .accessibilityHint(localized("點兩下展開或收合分組"))
             .accessibilityAddTraits(.isHeader)
 
@@ -576,11 +586,8 @@ struct BookSourceGroupHeaderRow: View {
                 }
                 if group.id != BookSourceRowGroup.defaultGroupID {
                     Button {
-                        let privacy = PrivacySettingsStore.shared
-                        let nextPrivate = !privacy.isBookSourceGroupPrivate(group.name)
-                        privacy.setBookSourceGroupPrivate(nextPrivate, groupName: group.name)
+                        actions.togglePrivate(group, !isPrivate)
                     } label: {
-                        let isPrivate = PrivacySettingsStore.shared.isBookSourceGroupPrivate(group.name)
                         Label(
                             localized(isPrivate ? "取消私密分組" : "設為私密分組"),
                             systemImage: isPrivate ? "lock.open" : "lock.fill")
@@ -652,7 +659,7 @@ private func previewSource(
     editVariables: { _ in },
     leaveGroup: { _, _ in }, pickGroup: { _, _ in }, moveToNewGroup: { _, _ in },
     pinToTop: { _ in },
-    pinToBottom: { _ in }, unpin: { _, _ in }, delete: { _ in }
+    pinToBottom: { _ in }, unpin: { _, _ in }, togglePrivate: { _, _ in }, delete: { _ in }
 )
 
 #Preview("來源配置列") {
@@ -680,7 +687,7 @@ private func previewSource(
 @MainActor private let previewGroupActions = BookSourceGroupActions(
     toggleExpansion: { _ in }, rename: { _ in }, pickMergeTarget: { _ in },
     setEnabled: { _, _ in }, select: { _ in }, copyToPasteboard: { _ in },
-    export: { _ in }, delete: { _ in }, resolveSources: { _ in [] })
+    export: { _ in }, delete: { _ in }, togglePrivate: { _, _ in }, resolveSources: { _ in [] })
 
 #Preview("分組表頭") {
     List {

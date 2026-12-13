@@ -4890,3 +4890,8 @@
 "驗證未通過" = "Authentication Failed";
 "此裝置尚未設定 Face ID、Touch ID 或解鎖密碼。" = "Face ID, Touch ID, or a device passcode is not set up on this device.";
 "驗證以關閉私密內容鎖定" = "Verify your identity to turn off private content lock";
+"驗證以啟用私密內容鎖定" = "Verify your identity to enable private content lock";
+"驗證以更改私密設定" = "Verify your identity to change privacy settings";
+"重設隱私設定" = "Reset Privacy Settings";
+"重設損毀的隱私設定？" = "Reset Corrupted Privacy Settings?";
+"目前的隱私設定資料無法讀取，已暫時進入保護狀態並保留原始資料。重設後將恢復為預設值。" = "The saved privacy settings could not be read. Protected mode is active and the original data has been preserved. Resetting will restore default settings.";

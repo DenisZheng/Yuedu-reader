@@ -18,6 +18,16 @@ struct SearchIdleContent<Hint: View>: View {
     @AppStorage(RecentReadingSelection.clearedAtStorageKey) private var readingClearedAt: Double = 0
     @AppStorage(OffShelfReadRecords.storageKey) private var offShelfReads = OffShelfReadRecords()
     private var privacy = PrivacySettingsStore.shared
+    @State private var visibleBooks: [RecentReadingSelection.Entry] = []
+
+    private struct RecentBooksKey: Equatable {
+        let isQueryEmpty: Bool
+        let showRecentReading: Bool
+        let shelfRevision: UInt64
+        let records: [OffShelfReadRecords.Record]
+        let clearedAt: Double
+        let privacyRevision: UInt64
+    }
 
     init(
         isQueryEmpty: Bool,
@@ -33,54 +43,86 @@ struct SearchIdleContent<Hint: View>: View {
 
     var body: some View {
         let _ = privacy.revision
-        if isQueryEmpty {
-            let queries = privacy.showRecentSearches
-                ? recentQueries.visibleQueries(hiding: privacy.hiddenSearchQueryKeySet)
-                : []
-            let books: [RecentReadingSelection.Entry] = privacy.showRecentReading
-                ? RecentReadingSelection.entries(
-                    shelf: bookStore.books,
-                    records: offShelfReads.records,
-                    clearedAt: RecentReadingSelection.clearedAt(storedValue: readingClearedAt),
-                    hiddenWorkKeys: privacy.hiddenWorkKeySet.union(privacy.privacyModeHiddenWorkKeys),
-                    dismissedAt: privacy.settings.dismissedRecentReadingAt,
-                    excludedShelfBookIDs: Set(bookStore.books.compactMap { privacy.isBookFromPrivateSource($0) ? $0.id : nil }),
-                    excludedSourceKeys: privacy.privateBookSourceURLSet
-                )
-                : []
-            if queries.isEmpty, books.isEmpty {
-                hint
+        let booksKey = RecentBooksKey(
+            isQueryEmpty: isQueryEmpty,
+            showRecentReading: privacy.showRecentReading,
+            shelfRevision: bookStore.mutationRevision,
+            records: offShelfReads.records,
+            clearedAt: readingClearedAt,
+            privacyRevision: privacy.revision
+        )
+        Group {
+            if isQueryEmpty {
+                let queries = privacy.showRecentSearches
+                    ? recentQueries.visibleQueries(hiding: privacy.hiddenSearchQueryKeySet)
+                    : []
+                let books = privacy.showRecentReading ? visibleBooks : []
+                if queries.isEmpty, books.isEmpty {
+                    hint
+                } else {
+                    SearchRecentsList(
+                        queries: queries,
+                        books: books,
+                        onSearch: onSearch,
+                        onRemoveQuery: { query in
+                            recentQueries = recentQueries.removing(query)
+                        },
+                        onHideQuery: { query in
+                            recentQueries = recentQueries.removing(query)
+                            privacy.hideSearchQuery(query)
+                        },
+                        onClearQueries: { recentQueries = RecentSearchQueries() },
+                        onOpenBook: onOpenBook,
+                        onRemoveBook: { entry in
+                            switch entry {
+                            case .shelf(let book):
+                                privacy.dismissRecentWork(title: book.title, author: book.author)
+                            case .record(let record):
+                                offShelfReads = offShelfReads.removing(title: record.title, author: record.author)
+                            }
+                        },
+                        onHideBook: { entry in
+                            privacy.hideWork(title: entry.title, author: entry.author)
+                            offShelfReads = offShelfReads.removing(title: entry.title, author: entry.author)
+                        },
+                        onClearBooks: { readingClearedAt = Date().timeIntervalSinceReferenceDate }
+                    )
+                }
             } else {
-                SearchRecentsList(
-                    queries: queries,
-                    books: books,
-                    onSearch: onSearch,
-                    onRemoveQuery: { query in
-                        recentQueries = recentQueries.removing(query)
-                    },
-                    onHideQuery: { query in
-                        recentQueries = recentQueries.removing(query)
-                        privacy.hideSearchQuery(query)
-                    },
-                    onClearQueries: { recentQueries = RecentSearchQueries() },
-                    onOpenBook: onOpenBook,
-                    onRemoveBook: { entry in
-                        switch entry {
-                        case .shelf(let book):
-                            privacy.dismissRecentWork(title: book.title, author: book.author)
-                        case .record(let record):
-                            offShelfReads = offShelfReads.removing(title: record.title, author: record.author)
-                        }
-                    },
-                    onHideBook: { entry in
-                        privacy.hideWork(title: entry.title, author: entry.author)
-                        offShelfReads = offShelfReads.removing(title: entry.title, author: entry.author)
-                    },
-                    onClearBooks: { readingClearedAt = Date().timeIntervalSinceReferenceDate }
-                )
+                hint
             }
-        } else {
-            hint
+        }
+        .task(id: booksKey) {
+            guard booksKey.isQueryEmpty, booksKey.showRecentReading else {
+                visibleBooks = []
+                return
+            }
+            let shelf = bookStore.books
+            let records = booksKey.records
+            let clearedAt = RecentReadingSelection.clearedAt(storedValue: booksKey.clearedAt)
+            let snapshot = privacy.bookPrivacySnapshot
+            let bookSources = BookSourceStore.shared.sources
+            let derived = await Task.detached(priority: .userInitiated) {
+                SourcePerfTrace.span("search.recentReading.filter", "main=\(Thread.isMainThread) books=\(shelf.count)") {
+                    let sourcesByID = Dictionary(bookSources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    let excludedShelfIDs = Set(shelf.compactMap { book -> UUID? in
+                        snapshot.isBookHidden(book, sourcesByID: sourcesByID) ? book.id : nil
+                    })
+                    let excludedSourceURLs = snapshot.effectivePrivateSourceURLs(in: bookSources)
+                    return RecentReadingSelection.entries(
+                        shelf: shelf,
+                        records: records,
+                        clearedAt: clearedAt,
+                        hiddenWorkKeys: snapshot.hiddenWorkKeys,
+                        dismissedAt: snapshot.dismissedRecentReadingAt,
+                        excludedShelfBookIDs: excludedShelfIDs,
+                        excludedSourceKeys: excludedSourceURLs,
+                        excludedSourceGroupKeys: snapshot.privateBookSourceGroupKeys
+                    )
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            visibleBooks = derived
         }
     }
 }

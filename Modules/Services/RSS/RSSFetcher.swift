@@ -147,32 +147,8 @@ enum RSSFeedParser {
 
 // MARK: - Shared Date Parsing
 
-private let sharedDateFormatters: [DateFormatter] = {
-    let formats = [
-        "EEE, dd MMM yyyy HH:mm:ss Z",
-        "EEE, dd MMM yyyy HH:mm:ss zzz",
-        "EEE, d MMM yyyy HH:mm:ss Z",
-        "EEE, d MMM yyyy HH:mm:ss zzz",
-        "yyyy-MM-dd HH:mm:ss",
-        "yyyy-MM-dd'T'HH:mm:ssZ",
-        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-        "yyyy-MM-dd'T'HH:mm:ssXXXXX",
-        "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
-        "yyyy/MM/dd HH:mm:ss"
-    ]
-    return formats.map { format in
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = format
-        return formatter
-    }
-}()
-
 private func parseDateRFC(_ string: String) -> Date? {
-    for formatter in sharedDateFormatters {
-        if let date = formatter.date(from: string) { return date }
-    }
-    return nil
+    RSSDateParser.parse(string)
 }
 
 private func resolveURL(_ urlString: String, relativeTo baseURL: String?) -> String {
@@ -242,6 +218,7 @@ private final class RSSXMLParserDelegate: NSObject, XMLParserDelegate {
         var link: String?
         var permalink: String?
         var datePublished: Date?
+        var datePublishedText: String?
         var authors: Set<ParsedAuthor> = []
         var attachments: Set<ParsedAttachment> = []
         var imageURL: String?
@@ -350,6 +327,7 @@ private final class RSSXMLParserDelegate: NSObject, XMLParserDelegate {
             if name == "creator" && !text.isEmpty {
                 currentItem.authors.insert(authorFromString(text))
             } else if name == "date" && !text.isEmpty {
+                if currentItem.datePublishedText == nil { currentItem.datePublishedText = text }
                 currentItem.datePublished = currentItem.datePublished ?? parseDateRFC(text)
             }
             return
@@ -382,6 +360,7 @@ private final class RSSXMLParserDelegate: NSObject, XMLParserDelegate {
         case "description":
             if currentItem.body == nil && !text.isEmpty { currentItem.body = text }
         case "pubdate":
+            if currentItem.datePublishedText == nil && !text.isEmpty { currentItem.datePublishedText = text }
             if currentItem.datePublished == nil { currentItem.datePublished = parseDateRFC(text) }
         case "author", "dc:creator":
             if !text.isEmpty { currentItem.authors.insert(authorFromString(text)) }
@@ -454,7 +433,7 @@ private final class RSSXMLParserDelegate: NSObject, XMLParserDelegate {
             title: title.isEmpty ? nil : title, language: nil,
             contentHTML: contentHTML.isEmpty ? nil : contentHTML, contentText: nil,
             summary: itemSummary, imageURL: item.imageURL, bannerImageURL: nil,
-            datePublished: item.datePublished, dateModified: nil,
+            datePublished: item.datePublished, datePublishedText: item.datePublishedText, dateModified: nil,
             authors: item.authors.isEmpty ? nil : item.authors,
             tags: nil, attachments: item.attachments.isEmpty ? nil : item.attachments
         )
@@ -498,6 +477,7 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
         var link: String?
         var permalink: String?
         var datePublished: Date?
+        var datePublishedText: String?
         var dateModified: Date?
         var authors: Set<ParsedAuthor> = []
         var attachments: Set<ParsedAttachment> = []
@@ -634,10 +614,12 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
         case "link":
             handleArticleLink()
         case "published":
+            if currentItem.datePublishedText == nil && !text.isEmpty { currentItem.datePublishedText = text }
             currentItem.datePublished = currentItem.datePublished ?? parseDateRFC(text)
         case "updated":
             currentItem.dateModified = parseDateRFC(text)
         case "issued":
+            if currentItem.datePublishedText == nil && !text.isEmpty { currentItem.datePublishedText = text }
             if currentItem.datePublished == nil { currentItem.datePublished = parseDateRFC(text) }
         case "modified":
             if currentItem.dateModified == nil { currentItem.dateModified = parseDateRFC(text) }
@@ -743,7 +725,7 @@ private final class AtomXMLParserDelegate: NSObject, XMLParserDelegate {
             title: title.isEmpty ? nil : title, language: item.language,
             contentHTML: contentHTML.isEmpty ? nil : contentHTML, contentText: nil,
             summary: itemSummary, imageURL: item.imageURL, bannerImageURL: nil,
-            datePublished: item.datePublished, dateModified: item.dateModified,
+            datePublished: item.datePublished, datePublishedText: item.datePublishedText, dateModified: item.dateModified,
             authors: item.authors.isEmpty ? nil : item.authors,
             tags: nil, attachments: item.attachments.isEmpty ? nil : item.attachments
         )
@@ -883,7 +865,8 @@ private enum JSONFeedParser {
         let summary = item[Key.summary] as? String
         let imageURL = item[Key.image] as? String
         let bannerImageURL = item[Key.bannerImage] as? String
-        let datePublished = (item[Key.datePublished] as? String).flatMap { parseDateRFC($0) }
+        let rawDatePublished = (item[Key.datePublished] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let datePublished = rawDatePublished.flatMap { parseDateRFC($0) }
         let dateModified = (item[Key.dateModified] as? String).flatMap { parseDateRFC($0) }
         let authors = parseAuthors(item)
         let tags = (item[Key.tags] as? [String]).map { Set($0) }
@@ -894,7 +877,9 @@ private enum JSONFeedParser {
             title: title, language: language,
             contentHTML: contentHTML, contentText: contentText,
             summary: summary, imageURL: imageURL, bannerImageURL: bannerImageURL,
-            datePublished: datePublished, dateModified: dateModified,
+            datePublished: datePublished,
+            datePublishedText: rawDatePublished?.isEmpty == false ? rawDatePublished : nil,
+            dateModified: dateModified,
             authors: authors, tags: tags, attachments: attachments
         )
     }
@@ -1004,7 +989,8 @@ private enum RSSInJSONParser {
         }
         if contentHTML == nil && contentText == nil && title == nil { return nil }
 
-        let datePublished = (item["pubDate"] as? String).flatMap { parseDateRFC($0) }
+        let rawDatePublished = (item["pubDate"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let datePublished = rawDatePublished.flatMap { parseDateRFC($0) }
         let authors = parseAuthors(item)
         let tags = parseTags(item)
         let attachments = parseAttachments(item)
@@ -1026,7 +1012,9 @@ private enum RSSInJSONParser {
             title: title, language: nil,
             contentHTML: contentHTML, contentText: contentText,
             summary: nil, imageURL: nil, bannerImageURL: nil,
-            datePublished: datePublished, dateModified: nil,
+            datePublished: datePublished,
+            datePublishedText: rawDatePublished?.isEmpty == false ? rawDatePublished : nil,
+            dateModified: nil,
             authors: authors, tags: tags, attachments: attachments
         )
     }
@@ -1375,16 +1363,6 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
         return RSSFeedInfo(title: title, homepageURL: homepageURL, faviconURL: faviconURL)
     }
 
-    private let dateFormatters: [DateFormatter] = {
-        ["EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz",
-         "EEE, d MMM yyyy HH:mm:ss Z", "EEE, d MMM yyyy HH:mm:ss zzz",
-         "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ssZ",
-         "yyyy-MM-dd'T'HH:mm:ss.SSSZ", "yyyy-MM-dd'T'HH:mm:ssXXXXX",
-         "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"].map { f in
-            let d = DateFormatter(); d.locale = Locale(identifier: "en_US_POSIX"); d.dateFormat = f; return d
-        }
-    }()
-
     init(sourceId: String, feedURL: String) {
         self.sourceId = sourceId
         self.feedURL = feedURL
@@ -1485,7 +1463,7 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
         let htmlMeta = contentMetadata(from: rawHTML)
         let summary = RSSContentSanitizer.summary(from: rawHTML)
         let rawDate = currentItem["pubDate"] ?? htmlMeta.dateString
-        let pubDate = rawDate.flatMap { parseDate($0) ?? RSSDateParser.parse($0) }
+        let pubDate = RSSDateParser.parse(rawDate)
         let author = currentItem["author"].map { RSSContentSanitizer.cleanText($0) } ?? htmlMeta.author
         let rawImage = currentItem["imageURL"].flatMap { $0.isEmpty ? nil : $0 } ?? htmlMeta.imageURL
         let imageURL = rawImage.flatMap { URL(string: $0)?.upgradedToHTTPS().absoluteString }
@@ -1515,11 +1493,6 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
     }
 
     private func stableID(title: String, link: String) -> String { link.isEmpty ? "\(sourceId)::\(title)" : link }
-
-    private func parseDate(_ string: String) -> Date? {
-        for f in dateFormatters { if let d = f.date(from: string) { return d } }
-        return nil
-    }
 }
 
 // MARK: - RSSContentSanitizer

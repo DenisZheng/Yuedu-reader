@@ -89,9 +89,17 @@ struct ReaderBookSearchView: View {
         }
     }
 
+    private var visibleHistory: [String] {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
+        guard privacy.showRecentSearches else { return [] }
+        return history.visibleQueries(hiding: privacy.hiddenSearchQueryKeySet)
+    }
+
     @ViewBuilder
     private var recentSearches: some View {
-        if history.queries.isEmpty {
+        let visible = visibleHistory
+        if visible.isEmpty {
             ContentUnavailableView {
                 UnavailableLabel(localized("搜尋書籍"), systemImage: "magnifyingglass")
             } description: {
@@ -100,7 +108,7 @@ struct ReaderBookSearchView: View {
         } else {
             List {
                 Section {
-                    ForEach(history.queries, id: \.self) { recent in
+                    ForEach(visible, id: \.self) { recent in
                         Button {
                             query = recent
                             submit(recent)
@@ -110,7 +118,11 @@ struct ReaderBookSearchView: View {
                         }
                         .interfaceSectionSurface()
                     }
-                    .onDelete { history = history.removing(atOffsets: $0) }
+                    .onDelete { offsets in
+                        for index in offsets where visible.indices.contains(index) {
+                            history = history.removing(visible[index])
+                        }
+                    }
                 } header: {
                     HStack {
                         Text(localized("最近搜索"))

@@ -85,9 +85,7 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings_rss_notifications")
 
                         NavigationLink(value: LocalRoute.privacyHistory) {
-                            Label(localized("隱私與歷史紀錄"), systemImage: "hand.raised")
-                                .foregroundColor(DSColor.textPrimary)
-                                .labelStyle(IconConsistentLabelStyle())
+                            SettingsRowLabel(localized("隱私與歷史紀錄"), systemImage: "hand.raised")
                         }
                         .accessibilityIdentifier("settings_privacy_history")
                     } header: {
@@ -271,6 +269,9 @@ struct SettingsView: View {
                 case .rssNotifications: RSSNotificationSettingsView()
                 case .privacyHistory: PrivacySettingsView()
                 }
+            }
+            .navigationDestination(for: PrivacySettingsView.SubRoute.self) { route in
+                PrivacySettingsView.destination(for: route)
             }
             #if DEBUG
             // 调试启动可直达本地诊断页；Release 不包含该入口。

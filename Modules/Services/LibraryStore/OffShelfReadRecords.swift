@@ -10,19 +10,28 @@ import Foundation
 /// Kept on this device in user defaults, where `@AppStorage(OffShelfReadRecords.storageKey)`
 /// reads it.
 struct OffShelfReadRecords: Equatable {
-    struct Record: Codable, Equatable {
+    struct Record: Codable, Equatable, Sendable {
         let title: String
         let author: String
         let coverUrl: String
         let lastRead: Date
         var sourceKey: String?
+        var sourceGroup: String?
 
-        init(title: String, author: String, coverUrl: String, lastRead: Date, sourceKey: String? = nil) {
+        init(
+            title: String,
+            author: String,
+            coverUrl: String,
+            lastRead: Date,
+            sourceKey: String? = nil,
+            sourceGroup: String? = nil
+        ) {
             self.title = title
             self.author = author
             self.coverUrl = coverUrl
             self.lastRead = lastRead
             self.sourceKey = sourceKey
+            self.sourceGroup = sourceGroup
         }
     }
 
@@ -69,10 +78,50 @@ struct OffShelfReadRecords: Equatable {
         author: String,
         coverUrl: String,
         sourceKey: String? = nil,
+        sourceGroup: String? = nil,
         at date: Date = Date(),
         defaults: UserDefaults = .standard
     ) {
-        record([Record(title: title, author: author, coverUrl: coverUrl, lastRead: date, sourceKey: sourceKey)], defaults: defaults)
+        record(
+            [Record(
+                title: title,
+                author: author,
+                coverUrl: coverUrl,
+                lastRead: date,
+                sourceKey: sourceKey,
+                sourceGroup: sourceGroup
+            )],
+            defaults: defaults
+        )
+    }
+
+    /// 按隐私策略统一判断是否记录未入书架的阅读/收听/观看记录，避免详情页重复判断。
+    @MainActor
+    static func recordIfAllowed(
+        title: String,
+        author: String,
+        coverUrl: String,
+        sourceURL: String?,
+        sourceGroup: String?,
+        at date: Date = Date(),
+        privacy: PrivacySettingsStore = .shared,
+        defaults: UserDefaults = .standard
+    ) {
+        guard privacy.shouldRecordReadingHistory(
+            sourceURL: sourceURL,
+            sourceGroup: sourceGroup,
+            title: title,
+            author: author
+        ) else { return }
+        record(
+            title: title,
+            author: author,
+            coverUrl: coverUrl,
+            sourceKey: sourceURL,
+            sourceGroup: sourceGroup,
+            at: date,
+            defaults: defaults
+        )
     }
 
     static func remove(title: String, author: String, defaults: UserDefaults = .standard) {
@@ -89,7 +138,14 @@ struct OffShelfReadRecords: Equatable {
         let additions = entries.compactMap { item -> Record? in
             let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return nil }
-            return Record(title: title, author: item.author, coverUrl: item.coverUrl, lastRead: item.lastRead, sourceKey: item.sourceKey)
+            return Record(
+                title: title,
+                author: item.author,
+                coverUrl: item.coverUrl,
+                lastRead: item.lastRead,
+                sourceKey: item.sourceKey,
+                sourceGroup: item.sourceGroup
+            )
         }
         guard !additions.isEmpty else { return }
         let stored = defaults.string(forKey: storageKey).flatMap(OffShelfReadRecords.init(rawValue:))

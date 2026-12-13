@@ -391,7 +391,8 @@ struct RSSListView: View {
             .task(id: key) {
                 guard let key, key != appliedBrowseKey else { return }
                 let sources = store.sources, groups = store.folders
-                let unread = key.hideRead ? Set(sources.filter { store.unreadCount(for: $0.id) > 0 }.map(\.id)) : nil
+                let privacy = PrivacySettingsStore.shared.rssPrivacySnapshot
+                let unread = key.hideRead ? Set(sources.filter { !privacy.isPrivate($0) && store.unreadCount(for: $0.id) > 0 }.map(\.id)) : nil
                 let result = await Task.detached(priority: .userInitiated) {
                     RSSSourceBrowse.sources(sources, folders: groups, group: key.group, query: key.query, unreadIDs: unread)
                 }.value
@@ -547,11 +548,8 @@ struct RSSListView: View {
 
             Button {
                 let nextPrivate = !isPrivateGroup
-                PrivacySettingsStore.shared.setRSSGroupPrivate(nextPrivate, groupName: folder.name)
-                if nextPrivate {
-                    store.pruneDeliveredNotifications(for: store.sources(in: folder).map(\.id))
-                } else {
-                    RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                Task {
+                    await PrivacySettingsStore.shared.applyRSSGroupPrivate(nextPrivate, groupName: folder.name, store: store)
                 }
             } label: {
                 Label(
@@ -598,17 +596,19 @@ struct RSSListView: View {
         let privacy = PrivacySettingsStore.shared
         let _ = privacy.revision
         let isPrivate = privacy.isRSSSourcePrivate(source)
+        let isLocked = privacy.isRSSSourceLocked(source)
         let isDirectlyPrivate = privacy.isRSSSourceDirectlyPrivate(source.id)
         return NavigationLink(destination: RSSFeedView(source: source, store: store)) {
             if grid {
-                RSSSourceGridLabel(source: source, unreadCount: isPrivate ? 0 : store.unreadCount(for: source.id), isPrivate: isPrivate)
+                RSSSourceGridLabel(source: source, unreadCount: isPrivate ? 0 : store.unreadCount(for: source.id), isPrivate: isPrivate, isLocked: isLocked)
             } else {
                 RSSMainFeedRow(
                     title: source.name,
                     unreadCount: isPrivate ? 0 : store.unreadCount(for: source.id),
                     icon: .source(source),
                     indent: indent,
-                    isPrivate: isPrivate
+                    isPrivate: isPrivate,
+                    isLocked: isLocked
                 )
             }
         }
@@ -617,18 +617,15 @@ struct RSSListView: View {
         .tint(.primary)
         .contextMenu {
             Button {
-                sourceForInfo = source
+                authorizeSourceAction(source) { sourceForInfo = source }
             } label: {
                 Label(localized("取得資訊"), systemImage: "info.circle")
             }
 
             Button {
                 let nextPrivate = !isDirectlyPrivate
-                privacy.setRSSSourcePrivate(nextPrivate, sourceIDs: [source.id])
-                if nextPrivate {
-                    store.pruneDeliveredNotifications(for: [source.id])
-                } else {
-                    RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                Task {
+                    await privacy.applyRSSSourcesPrivate(nextPrivate, sourceIDs: [source.id], store: store)
                 }
             } label: {
                 Label(
@@ -639,27 +636,27 @@ struct RSSListView: View {
 
             if let homeRoute = source.homepageLinkRoute, homeRoute != .unopenable {
                 Button {
-                    open(homeRoute)
+                    authorizeSourceAction(source) { open(homeRoute) }
                 } label: {
                     Label(localized("開啟首頁"), systemImage: "safari")
                 }
             }
 
             Button {
-                copyURLString(source.url)
+                authorizeSourceAction(source) { copyURLString(source.url) }
             } label: {
                 Label(localized("複製訂閱 URL"), systemImage: "doc.on.doc")
             }
 
             if let homepageURL = source.homepageURL, URL(string: homepageURL) != nil {
                 Button {
-                    copyURLString(homepageURL)
+                    authorizeSourceAction(source) { copyURLString(homepageURL) }
                 } label: {
                     Label(localized("複製首頁 URL"), systemImage: "doc.on.doc")
                 }
             }
 
-            if store.unreadCount(for: source.id) > 0 {
+            if !isPrivate, store.unreadCount(for: source.id) > 0 {
                 Button {
                     store.markAllRead(sourceID: source.id)
                 } label: {
@@ -668,7 +665,7 @@ struct RSSListView: View {
             }
 
             Button {
-                sourceToEdit = source
+                authorizeSourceAction(source) { sourceToEdit = source }
             } label: {
                 Label(localized("編輯訂閱"), systemImage: "pencil")
             }
@@ -703,7 +700,7 @@ struct RSSListView: View {
 
     @ViewBuilder
     private func sourceLeadingSwipeActions(_ source: RSSSource) -> some View {
-        if store.unreadCount(for: source.id) > 0 {
+        if !PrivacySettingsStore.shared.isRSSSourcePrivate(source), store.unreadCount(for: source.id) > 0 {
             RSSHomeRowAction(title: localized("標記全部已讀"), systemImage: "checkmark.circle") {
                 store.markAllRead(sourceID: source.id)
             }
@@ -718,14 +715,29 @@ struct RSSListView: View {
         }
 
         RSSHomeRowAction(title: localized("編輯訂閱"), systemImage: "pencil") {
-            sourceToEdit = source
+            authorizeSourceAction(source) { sourceToEdit = source }
         }
         .tint(.orange)
     }
 
+    private func authorizeSourceAction(_ source: RSSSource, action: @escaping @MainActor () -> Void) {
+        let privacy = PrivacySettingsStore.shared
+        guard privacy.isRSSSourceLocked(source) else {
+            action()
+            return
+        }
+        Task {
+            let outcome = await privacy.authorizeUnprotectIfNeeded(reason: localized("驗證身份以存取私密內容"))
+            if outcome == .authenticated {
+                action()
+            }
+        }
+    }
+
     private func visibleSources(_ sources: [RSSSource]) -> [RSSSource] {
-        sources.filter { source in
-            !hideReadFeeds || store.unreadCount(for: source.id) > 0
+        let privacy = PrivacySettingsStore.shared
+        return sources.filter { source in
+            !hideReadFeeds || (!privacy.isRSSSourcePrivate(source) && store.unreadCount(for: source.id) > 0)
         }
     }
 
@@ -755,8 +767,9 @@ struct RSSListView: View {
         guard !didBackfillSourceMetadata else { return }
         didBackfillSourceMetadata = true
 
+        let privacy = PrivacySettingsStore.shared
         let candidates = store.sources.filter { source in
-            source.enabled && !source.hasLegadoSignature && (
+            source.enabled && !source.hasLegadoSignature && !privacy.isRSSSourceLocked(source) && (
                 source.homepageURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false ||
                 source.faviconURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
             )
@@ -768,7 +781,8 @@ struct RSSListView: View {
     @MainActor
     private func refreshAllSources() async {
         guard !isRefreshingAll else { return }
-        let sources = store.sources.filter(\.enabled)
+        let privacy = PrivacySettingsStore.shared
+        let sources = store.sources.filter { $0.enabled && !$0.opensAsWebPage && !privacy.isRSSSourceLocked($0) }
         guard !sources.isEmpty else { return }
 
         isRefreshingAll = true
@@ -1510,6 +1524,7 @@ private struct RSSMainFeedRow: View {
     let icon: RSSMainFeedIcon
     var indent: CGFloat = 0
     var isPrivate: Bool = false
+    var isLocked: Bool = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1547,7 +1562,7 @@ private struct RSSMainFeedRow: View {
     private var iconView: some View {
         switch icon {
         case .source(let source):
-            RSSFaviconView(source: source, size: 26)
+            RSSFaviconView(source: source, size: 26, isLocked: isLocked)
                 .frame(width: 32, height: 32)
         case .system(let imageName, let tint):
             Image(systemName: imageName)

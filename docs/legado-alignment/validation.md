@@ -2,6 +2,48 @@
 
 本文件只记录实际执行证据和阻碍。计划见 [implementation-plan.md](implementation-plan.md)，不能把环境检查或文档完成当作 RSS 已实现。
 
+## 隐私保护、RSS 日期解析与审查修复回归（2026-12-13）
+
+基于 `0889179d` 修复两轮双轴代码审查报告的全部阻断项与规范问题，涵盖：
+
+- **隐私认证与防绕过**：开启/关闭生物识别保护与解除私密源/分组保护统一先经 `BiometricPrivacyAuth` 真实认证；`RSSArticleReaderView`、`RSSSourcePageSheet`/`RSSSourcePageScreen`、`RSSSourceSettingsView` 与 `EditRSSSourceSheet`（含订阅页侧滑编辑与整理页编辑入口）锁定时完整遮蔽内容、工具栏与网络任务，退后台自动关闭已呈现网页并重锁；未解锁私密 RSS 源跳过元数据补全、统一刷新、活性检查与图标下载；`BackgroundPrivacyShield` 仅豁免认证弹窗引起的 `.inactive`，真正进入 `.background` 仍遮罩并使用语义颜色/字级。
+- **历史、私密源与 AI 推荐隔离**：`PrivacySettingsStore` 存储损坏时保留原始字节并完全失败关闭（所有 RSS 源、书源、作品与搜索词按私密/隐藏处理），仅在用户鉴权确认后重设；持久化改为后台串行合并写入并增量更新索引，统一封装解除私密鉴权逻辑；`clearSearchHistory` 移至后台扫描并清除全局及每书搜索历史键，`ReaderBookSearchView` 过滤已隐藏词；`clearReadingAndBrowseHistory` 记录清除时间线以覆盖探索页「继续阅读」（保留书架与进度），并支持注入隔离 `BrowseHistoryStore`；隐私模式发起的 RSS 远程搜索（包括退出模式后才返回的在途响应）仅驻留内存会话，退出源页清理且不写入 `rss_articles.json` / `rss_article_status.json` 或智能聚合；书源分组统一复用 `BookSourceCheckMarks.groups(in:)`（含中文分号 `；`），未入书架记录保存真实 `bookSourceUrl` 与分组并在最近阅读中展开私密分组；`BookSourceProvider` 与 `ExploreHome` 按 `bookSourcePrivacyRevision` 即时隐藏全部私密书源栏目；`AIRecommendationService` 与 `AIRecommendationProvider` 在请求输入、结果解析、封面补全与缓存展示均过滤隐藏作品，且隐私模式（含请求进行中开启隐私模式）不发起新推荐也不保存推荐结果。
+- **RSS 日期、排序、主线程性能与行视图观察收敛**：`RSSDateParser` 优先保留带时区的混合时间戳，严格拒绝非法日历日期与越界小时，策略改用枚举并记录正则编译错误；普通 Feed 主解析路径统一使用 `RSSDateParser.parse` 并保留 `pubDateText`；`RSSSource.matchesRuntimeContract(of:)` 忽略本地排序偏好，在途分页期间切换排序不再丢弃响应；公开文件夹未读数与已读筛选排除私密源；`RSSStore.scopedArticles` / `hasArticles`、通知清理与角标、`AIRecommendationService.recentlyRead`、`RSSFeedView`、`RSSSmartFeedView`、`SearchRecentsPanel`、`ShelfProvider`、`PrivacySettingsView` 均移至后台线程派生并预计算日期展示文案；`RSSFaviconView`、`BookSourceRowViews`、`AIRecommendationRow` 改为由父级传入窄状态值而不再直接观察 `PrivacySettingsStore.shared`；`PrivacySettingsView` 改为值路由并补齐列表表面样式，`BookSourceRowViews` / `BookSearchView` 补齐 VoiceOver 状态与转子操作；测试读取持久化文件改为显式 `try` 断言而非 `try?`。
+
+环境：iPhone 18 Pro Max／iOS 27.2 模拟器、`Reader-Fork-Dev`（通过 `bash scripts/sim.sh xcode` 与 `dest` 解析），串行执行：
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)"
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+export YUEDU_SCHEME=Reader-Fork-Dev
+bash scripts/xctest.sh -l .artifacts/review-fixes-round2/xctest.log -- \
+  -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+  -resultBundlePath .artifacts/review-fixes-round2/xctest.xcresult \
+  -only-testing:'yuedu appTests/RSSDateAndSortTests' \
+  -only-testing:'yuedu appTests/HistoryPrivacyTests' \
+  -only-testing:'yuedu appTests/PrivateSourcePrivacyTests' \
+  -only-testing:'yuedu appTests/PrivacyModeAndSettingsTests' \
+  -only-testing:'yuedu appTests/BiometricAndBackgroundPrivacyTests' \
+  -only-testing:'yuedu appTests/SearchRecentsTests' \
+  -only-testing:'yuedu appTests/AIRecommendationServiceTests' \
+  -only-testing:'yuedu appTests/AIRecommendationSectionTests' \
+  -only-testing:'yuedu appTests/HomeCompactReadingCardTests' \
+  -only-testing:'yuedu appTests/RSSStoreTests' \
+  -only-testing:'yuedu appTests/RSSUnreadCountTests' \
+  -only-testing:'yuedu appTests/RSSBrowsingContractTests' \
+  -only-testing:'yuedu appTests/RSSOpeningViewTests' \
+  -only-testing:'yuedu appTests/RSSSourceBrowseTests' \
+  -only-testing:'yuedu appTests/RSSSourceHealthCheckerTests' \
+  -only-testing:'yuedu appTests/DismissalSequencedPresentationTests' \
+  -only-testing:'yuedu appTests/BookSourceRowEntriesTests' \
+  -only-testing:'yuedu appTests/RSSRuntimeIntegrationTests'
+```
+
+- 决定性输出：`✔ Test run with 188 tests in 18 suites passed after 23.202 seconds.`、`** TEST SUCCEEDED **`（0 失败；既有性能基准项 `the total unread count over 10 000 articles` 按默认配置跳过 1 项）。日志与结果包位于 `.artifacts/review-fixes-round2/`。
+- 静态与契约检查：`ruby scripts/check_localizations.rb` 输出 `Localization OK`（5 种语言，4479 键）；`plutil -lint Info.plist` 输出 `Info.plist: OK`；`python3 -I scripts/tests/test_source_debug_logging_privacy.py` 输出 `Ran 5 tests ... OK`；标题模式 `grep` 仅命中白名单根页与 `RootTabTitle.swift` 定义；`git diff --check` 无输出。
+- 未验证项：真机真实 Face ID / 设备密码弹窗、真机多任务切换预览遮罩、iPad 与最低 iOS 17 运行时、以及全 App UI 测试与实源网络请求未在本次运行。
+- 回滚方式：直接撤销本轮工作区修改（回到 `0889179d`），不涉及破坏性数据迁移；新增的可选字段（`readingHistoryClearedAt`、`sourceGroup`、`datePublishedText`）向前向后兼容。
+
 ## 提交前组合回归（2026-11-28）
 
 用同一份待提交代码，在 `Reader-Fork-Dev` 下串行执行 `bash scripts/xctest.sh -- -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile`，沿用下方 RSS 回环 fixture，使用原 DerivedData。运行后核对了源码差异指纹，待提交代码与受测代码一致。

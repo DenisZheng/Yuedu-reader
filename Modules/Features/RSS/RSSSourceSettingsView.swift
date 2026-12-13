@@ -14,15 +14,25 @@ struct RSSSourceSettingsView: View {
 
     private var source: RSSSource? { store.source(id: sourceID) }
 
+    private var isPrivateLocked: Bool {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
+        guard let source else { return false }
+        return privacy.isRSSSourceLocked(source)
+    }
+
     var body: some View {
+        let locked = isPrivateLocked
         Group {
             if let source {
-                form(source)
+                PrivateContentLockGate(isLocked: locked) {
+                    form(source)
+                }
             } else {
                 ContentUnavailableView(localized("訂閱已刪除"), systemImage: "trash")
             }
         }
-        .navigationTitle(localized("來源設定"))
+        .navigationTitle(locked ? localized("私密內容") : localized("來源設定"))
         .toolbarTitleDisplayMode(.inline)
         .themedAppSurface(for: .rss)
         .onDisappear { debugger.cancel() }
@@ -40,17 +50,16 @@ struct RSSSourceSettingsView: View {
             Section {
                 let privacy = PrivacySettingsStore.shared
                 let _ = privacy.revision
-                Toggle(localized("設為私密來源"), isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { privacy.isRSSSourceDirectlyPrivate(source.id) },
                     set: { isPrivate in
-                        privacy.setRSSSourcePrivate(isPrivate, sourceIDs: [source.id])
-                        if isPrivate {
-                            store.pruneDeliveredNotifications(for: [source.id])
-                        } else {
-                            RSSNotificationManager.shared.updateBadge(unreadCount: store.totalUnreadCount())
+                        Task {
+                            await privacy.applyRSSSourcesPrivate(isPrivate, sourceIDs: [source.id], store: store)
                         }
                     }
-                ))
+                )) {
+                    SettingsRowLabel(localized("設為私密來源"), systemImage: "lock.fill")
+                }
                 .accessibilityIdentifier("rss.settings.private")
             } footer: {
                 let isGroupPrivate = PrivacySettingsStore.shared.isRSSGroupPrivate(source.sourceGroup)

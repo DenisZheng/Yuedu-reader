@@ -426,11 +426,13 @@ struct BookSourceListView: View {
     /// Rows are built only while on screen — see `HostedCollectionList` for why this is not
     /// a SwiftUI `List` any more. The rows themselves are unchanged SwiftUI views.
     private var sourceList: some View {
+        let privacy = PrivacySettingsStore.shared
+        let privacyVersion = Int(truncatingIfNeeded: privacy.bookSourcePrivacyRevision)
         let rowActions = self.rowActions
         let groupActions = self.groupActions
         return HostedCollectionList(
             items: model.items,
-            contentVersion: model.contentVersion,
+            contentVersion: model.contentVersion &+ privacyVersion,
             animatesItemChanges: model.animatesItemChange,
             scrollRequest: model.scrollRequest,
             showsSeparator: { item in
@@ -452,9 +454,12 @@ struct BookSourceListView: View {
                 )
             case .group(let id):
                 if let group = model.group(id) {
+                    let isPrivateGroup = !group.isPinGroup && group.id != BookSourceRowGroup.defaultGroupID
+                        && privacy.isBookSourceGroupPrivate(group.name)
                     BookSourceGroupHeaderRow(
                         group: group,
                         expanded: model.isExpanded(id),
+                        isPrivate: isPrivateGroup,
                         actions: groupActions
                     )
                     .padding(.horizontal, DSSpacing.md)
@@ -467,6 +472,8 @@ struct BookSourceListView: View {
                         pin: model.pin(for: id),
                         health: healthChecker.healthById[id],
                         groupScope: model.groupScope(of: id, listedUnder: groupID),
+                        isPrivate: privacy.isBookSourcePrivate(source),
+                        isDirectlyPrivate: privacy.isBookSourceDirectlyPrivate(source.bookSourceUrl),
                         actions: rowActions
                     )
                 }
@@ -500,6 +507,14 @@ struct BookSourceListView: View {
             pinToTop: { self.pinSourceToTop($0) },
             pinToBottom: { self.pinSourceToBottom($0) },
             unpin: { self.unpinSource($0, announcement: $1) },
+            togglePrivate: { source, isPrivate in
+                Task {
+                    await PrivacySettingsStore.shared.applyBookSourcesPrivate(
+                        isPrivate,
+                        sourceURLs: [source.bookSourceUrl]
+                    )
+                }
+            },
             delete: { source in
                 self.model.deselect([source.id])
                 self.store.delete(id: source.id)
@@ -519,6 +534,14 @@ struct BookSourceListView: View {
             delete: { group in
                 self.deletingGroup = PendingGroupAction(
                     id: group.id, name: group.name, sourceIds: group.sourceIds)
+            },
+            togglePrivate: { group, isPrivate in
+                Task {
+                    await PrivacySettingsStore.shared.applyBookSourceGroupPrivate(
+                        isPrivate,
+                        groupName: group.name
+                    )
+                }
             },
             resolveSources: { self.model.sources(for: $0) }
         )

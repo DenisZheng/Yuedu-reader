@@ -370,6 +370,7 @@ struct BookSearchView: View {
                 } label: {
                     Image(systemName: isPrivateMode ? "eye.slash.circle.fill" : "eye.slash.circle")
                         .foregroundStyle(isPrivateMode ? DSColor.accent : DSColor.textPrimary)
+                        .accessibilityHidden(true)
                 }
                 .accessibilityLabel(localized(isPrivateMode ? "退出隱私模式" : "隱私模式"))
                 .accessibilityIdentifier("search.privacyMode")

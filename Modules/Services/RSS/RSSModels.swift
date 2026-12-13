@@ -64,6 +64,7 @@ struct ParsedFeedItem: Hashable, Sendable {
     var imageURL: String?
     var bannerImageURL: String?
     var datePublished: Date?
+    var datePublishedText: String? = nil
     var dateModified: Date?
     var authors: Set<ParsedAuthor>?
     var tags: Set<String>?
@@ -202,6 +203,15 @@ struct RSSSource: Codable, Identifiable, Equatable, Sendable {
     var sourceKey: String { url }
 
     var isLegadoRuleBased: Bool { ruleArticles != nil && !(ruleArticles?.isEmpty ?? true) }
+
+    /// 非运行时配置字段（如本地排序偏好）变化不影响正在进行的网络/分页请求。
+    func matchesRuntimeContract(of other: RSSSource) -> Bool {
+        var lhs = self
+        var rhs = other
+        lhs.articleSortOrder = nil
+        rhs.articleSortOrder = nil
+        return lhs == rhs
+    }
     var effectiveArticleSortOrder: RSSArticleSortOrder {
         articleSortOrder ?? (isLegadoRuleBased ? .sourceOrder : .newestFirst)
     }
@@ -457,6 +467,7 @@ struct RSSItem: Codable, Identifiable, Sendable {
         self.title = parsed.title ?? ""
         self.link = parsed.url ?? parsed.externalURL ?? ""
         self.pubDate = parsed.datePublished
+        self.pubDateText = parsed.datePublishedText
         self.dateModified = parsed.dateModified
         self.contentHTML = parsed.contentHTML ?? ""
         self.author = parsed.authors?.first?.name

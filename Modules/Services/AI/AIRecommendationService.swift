@@ -97,6 +97,7 @@ final class AIRecommendationService: ObservableObject {
     private let language: AIAnswerLanguage
     private let origin: AIDiagnostics.Origin
     private let now: () -> Date
+    private let privacy: PrivacySettingsStore
     private var task: Task<Void, Never>?
     /// A pass of `fillMissingCovers` is going on.
     private var fillingCovers = false
@@ -105,6 +106,7 @@ final class AIRecommendationService: ObservableObject {
     private var failedCoverLookups: Set<String> = []
 
     init(store: AIRecommendationStore? = nil,
+         privacy: PrivacySettingsStore = .shared,
          activeService: @escaping @MainActor () -> Result<AIProviderAssembly.ActiveService, AIProviderAssembly.Unavailable> = AIProviderAssembly.activeService,
          resolver: (any AIRecommendationResolving)? = nil,
          lookupEnabled: @escaping @MainActor () async -> Bool = AIRecommendationService.openLibraryChecked,
@@ -114,6 +116,7 @@ final class AIRecommendationService: ObservableObject {
          origin: AIDiagnostics.Origin = .observed,
          now: @escaping () -> Date = Date.init) {
         self.store = store ?? .shared
+        self.privacy = privacy
         self.activeService = activeService
         self.resolver = resolver ?? ModuleRecommendationResolver()
         self.lookupEnabled = lookupEnabled
@@ -143,18 +146,72 @@ final class AIRecommendationService: ObservableObject {
         activeService()
     }
 
-    /// The shelf books sent: those the reader has opened, most recently first, at most
-    /// `AIRecommendation.maximumBooks`. A book never opened is not 「最近讀的」.
-    static func recentlyRead(_ books: [ReadingBook]) -> [ReadingBook] {
-        Array(books.compactMap { book in book.lastOpenedDate.map { (book, $0) } }
-            .sorted { $0.1 > $1.1 }
-            .prefix(AIRecommendation.maximumBooks)
-            .map(\.0))
+    /// 送给 AI 的书架输入：只取已打开、最近打开的至多 `AIRecommendation.maximumBooks` 本。
+    /// 过滤、排序和书架匹配快照均在主线程外执行。
+    static func recentlyRead(
+        _ books: [ReadingBook],
+        privacy: PrivacySettingsStore = .shared,
+        bookSources: BookSourceStore = .shared
+    ) async -> [ReadingBook] {
+        let result = await recommendationBooksOffMain(
+            ReadingBookListSnapshot(books), privacy: privacy.bookPrivacySnapshot, bookSources: bookSources
+        )
+        return result.recentBooks
+    }
+
+    /// 阅读记录是值类型；工作线程只读此不可变数组快照，书架更新由数组写时复制隔离。
+    private struct ReadingBookListSnapshot: @unchecked Sendable {
+        let books: [ReadingBook]
+        init(_ books: [ReadingBook]) { self.books = books }
+    }
+
+    /// 非 Sendable 的阅读记录只通过不可变输入快照传入，返回值同样由此快照封装。
+    private struct RecommendationBooksSnapshot: @unchecked Sendable {
+        let recentBooks: [ReadingBook]
+        let shelfBooks: [AIRecommendation.Book]
+    }
+
+    @concurrent
+    private static func recommendationBooksOffMain(
+        _ snapshot: ReadingBookListSnapshot,
+        privacy: PrivacySettingsStore.BookPrivacySnapshot,
+        bookSources: BookSourceStore
+    ) async -> RecommendationBooksSnapshot {
+        let books = snapshot.books
+        let sourceIDs = Set(books.compactMap(\.bookSourceId))
+        return SourcePerfTrace.span(
+            "ai.recommend.recent-books",
+            "main=\(Thread.isMainThread) books=\(books.count) sources=\(sourceIDs.count)"
+        ) {
+            var sourcesByID: [UUID: BookSource] = [:]
+            sourcesByID.reserveCapacity(sourceIDs.count)
+            for id in sourceIDs {
+                if Task.isCancelled { return RecommendationBooksSnapshot(recentBooks: [], shelfBooks: []) }
+                if let source = bookSources.source(id: id) { sourcesByID[id] = source }
+            }
+
+            var shelfBooks: [AIRecommendation.Book] = []
+            shelfBooks.reserveCapacity(books.count)
+            var recent: [(ReadingBook, Date)] = []
+            recent.reserveCapacity(min(books.count, AIRecommendation.maximumBooks))
+            for book in books {
+                if Task.isCancelled { return RecommendationBooksSnapshot(recentBooks: [], shelfBooks: []) }
+                shelfBooks.append(.init(title: book.title, author: book.author))
+                guard !privacy.isBookHidden(book, sourcesByID: sourcesByID),
+                      !privacy.isBookClearedFromReadingHistory(book),
+                      let opened = book.lastOpenedDate else { continue }
+                recent.append((book, opened))
+            }
+            let recentBooks = recent.sorted { $0.1 > $1.1 }
+                .prefix(AIRecommendation.maximumBooks)
+                .map(\.0)
+            return RecommendationBooksSnapshot(recentBooks: recentBooks, shelfBooks: shelfBooks)
+        }
     }
 
     /// 產生推薦. Does nothing while a run is going on.
     func generate(shelf: BookStore) {
-        guard !state.isRunning else { return }
+        guard !state.isRunning, !privacy.isPrivacyModeActive else { return }
         let active: AIProviderAssembly.ActiveService
         switch activeService() {
         case let .success(service): active = service
@@ -171,16 +228,32 @@ final class AIRecommendationService: ObservableObject {
     func wait() async { await task?.value }
 
     private func run(shelf: BookStore, active: AIProviderAssembly.ActiveService) async {
+        guard !privacy.isPrivacyModeActive else {
+            state = .idle
+            return
+        }
         let list: AIRecommendationList
         do {
             list = try await ask(shelf: shelf, active: active)
         } catch {
+            guard !Task.isCancelled, !privacy.isPrivacyModeActive else {
+                state = .idle
+                return
+            }
             AppLogger.error("AI recommendations failed", error: error, context: ["service": active.name])
             state = .failed(error.localizedDescription)
             return
         }
+        guard !privacy.isPrivacyModeActive else {
+            state = .idle
+            return
+        }
         store.save(list)
-        if !list.entries.isEmpty, await lookupEnabled() {
+        if privacy.isPrivacyModeActive {
+            state = .idle
+            return
+        }
+        if !list.entries.isEmpty, await lookupEnabled(), !privacy.isPrivacyModeActive {
             await resolve(list)
         }
         // Whether Open Library was asked or not: it is unchecked, or knows no cover of the work
@@ -190,7 +263,11 @@ final class AIRecommendationService: ObservableObject {
     }
 
     private func ask(shelf: BookStore, active: AIProviderAssembly.ActiveService) async throws -> AIRecommendationList {
-        let recent = Self.recentlyRead(shelf.books)
+        let inputs = await Self.recommendationBooksOffMain(
+            ReadingBookListSnapshot(shelf.books), privacy: privacy.bookPrivacySnapshot, bookSources: .shared
+        )
+        let recent = inputs.recentBooks
+        guard !privacy.isPrivacyModeActive else { throw CancellationError() }
         guard !recent.isEmpty else { throw Failure.nothingRead }
         let books = await AIBookshelfOrganizerModel.shelfBooks(store: shelf, records: recent)
             .map { AIRecommendation.Book(title: $0.title, author: $0.author, category: $0.kind) }
@@ -201,6 +278,7 @@ final class AIRecommendationService: ObservableObject {
         trace.event("aiRecommendations", ["books": "\(books.count)", "genres": "\(input.genres.count)",
                                           "promptVersion": AIRecommendation.promptVersion])
         let provider = AITracedProvider(base: active.provider)
+        guard !privacy.isPrivacyModeActive else { throw CancellationError() }
         let raw: LLMRawResponse
         do {
             raw = try await AIDiagnostics.$current.withValue(trace) { try await provider.generate(request, model: nil) }
@@ -210,14 +288,15 @@ final class AIRecommendationService: ObservableObject {
             SourcePerfTrace.record("ai.recommend", "outcome=failed books=\(books.count)", since: started, thresholdMs: 0)
             throw error
         }
-        let shelfBooks = shelf.books.map { AIRecommendation.Book(title: $0.title, author: $0.author) }
-        let works: [AIRecommendation.Work]
+        let shelfBooks = inputs.shelfBooks
+        let parsedWorks: [AIRecommendation.Work]
         do {
-            works = try AIRecommendation.parse(raw, shelf: shelfBooks)
+            parsedWorks = try AIRecommendation.parse(raw, shelf: shelfBooks)
         } catch {
             SourcePerfTrace.record("ai.recommend", "outcome=invalid books=\(books.count)", since: started, thresholdMs: 0)
             throw error
         }
+        let works = parsedWorks.filter { !privacy.isWorkHidden(title: $0.title, author: $0.author) }
         SourcePerfTrace.record("ai.recommend", "outcome=ok books=\(books.count) works=\(works.count)", since: started, thresholdMs: 0)
         guard !works.isEmpty else { throw Failure.nothingNew }
         return AIRecommendationList(entries: works.map { .init(work: $0) }, generatedAt: now(),
@@ -232,8 +311,11 @@ final class AIRecommendationService: ObservableObject {
         var failed = 0
         state = .resolving(completed: 0, total: list.entries.count)
         for (index, entry) in list.entries.enumerated() {
+            if privacy.isPrivacyModeActive { break }
             do {
-                if let found = try await resolver.match(entry.work) {
+                let match = try await resolver.match(entry.work)
+                guard !privacy.isPrivacyModeActive else { break }
+                if let found = match {
                     matched += 1
                     store.setMatch(record: found.record, cover: found.cover, blurb: found.blurb,
                                    for: entry.id, generatedAt: list.generatedAt)
@@ -261,13 +343,15 @@ final class AIRecommendationService: ObservableObject {
     /// A run fills its own list; the home's row calls this for a list saved before covers
     /// were filled. Nothing while a run is going on, or while a pass is.
     func fillMissingCovers() async {
-        guard !state.isRunning, !fillingCovers, let list = store.list else { return }
+        guard !privacy.isPrivacyModeActive,
+              !state.isRunning, !fillingCovers, let list = store.list else { return }
         fillingCovers = true
         defer { fillingCovers = false }
         await fillCovers(of: list, reportsProgress: false)
     }
 
     private func fillCovers(of list: AIRecommendationList, reportsProgress: Bool) async {
+        guard !privacy.isPrivacyModeActive else { return }
         // The stored entries, not the run's: Open Library's covers were written to them since.
         guard let current = store.list, current.generatedAt == list.generatedAt else { return }
         let missing = current.entries.filter { needsCover($0, of: list) }.map(\.id)
@@ -279,7 +363,7 @@ final class AIRecommendationService: ObservableObject {
         var failed = 0
         if reportsProgress { state = .resolving(completed: 0, total: missing.count) }
         for (index, id) in missing.enumerated() {
-            if Task.isCancelled { break }
+            if Task.isCancelled || privacy.isPrivacyModeActive { break }
             // A list replaced since (重新產生) is no longer this pass's.
             guard let current = store.list, current.generatedAt == list.generatedAt else { break }
             if let entry = current.entries.first(where: { $0.id == id }), needsCover(entry, of: list) {
@@ -301,7 +385,11 @@ final class AIRecommendationService: ObservableObject {
     }
 
     private func needsCover(_ entry: AIRecommendationList.Entry, of list: AIRecommendationList) -> Bool {
-        entry.cover == nil && entry.coverFill == nil && !failedCoverLookups.contains(Self.coverKey(entry.id, of: list))
+        guard !privacy.isPrivacyModeActive,
+              !privacy.isWorkHidden(title: entry.work.title, author: entry.work.author) else {
+            return false
+        }
+        return entry.cover == nil && entry.coverFill == nil && !failedCoverLookups.contains(Self.coverKey(entry.id, of: list))
     }
 
     private static func coverKey(_ entryID: String, of list: AIRecommendationList) -> String {
@@ -323,7 +411,7 @@ final class AIRecommendationService: ObservableObject {
         var asked = false
         var failed = false
         for provider in providers {
-            if Task.isCancelled { return .notAsked }
+            if Task.isCancelled || privacy.isPrivacyModeActive { return .notAsked }
             let wanted = MetadataFillRunner.wanted([.cover], of: provider)
             guard !wanted.isEmpty else { continue }
             let query = MetadataFillQuery(copyID: UUID(), title: work.title, authors: [work.author], identifiers: [],
@@ -333,7 +421,7 @@ final class AIRecommendationService: ObservableObject {
             do {
                 let result = try await provider.lookUp(query)
                 // A search the row's leaving cut short is no answer: the work is asked again.
-                if Task.isCancelled { return .notAsked }
+                if Task.isCancelled || privacy.isPrivacyModeActive { return .notAsked }
                 if let name = FilledMetadata.coverFileName(result.values[.cover]) { return .answered(.file(name)) }
             } catch {
                 failed = true

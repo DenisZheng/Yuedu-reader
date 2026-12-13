@@ -8,19 +8,28 @@ struct RSSSourcePageSheet: View {
     let target: RSSOpenTarget
     var owner: RSSStore? = nil
     @Environment(\.dismiss) private var dismiss
+
+    private var isPrivateLocked: Bool {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
+        return privacy.isRSSSourcePrivate(source) && privacy.needsUnlockForPrivateContent
+    }
+
     var body: some View {
         NavigationStack {
-            RSSSourcePageScreen(source: source, target: target, owner: owner)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark")
-                                .frame(minWidth: DSLayout.minimumTapTarget, minHeight: DSLayout.minimumTapTarget)
-                        }
-                        .accessibilityLabel(localized("關閉"))
-                        .accessibilityIdentifier("rss.web.close")
+            PrivateContentLockGate(isLocked: isPrivateLocked) {
+                RSSSourcePageScreen(source: source, target: target, owner: owner)
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .frame(minWidth: DSLayout.minimumTapTarget, minHeight: DSLayout.minimumTapTarget)
                     }
+                    .accessibilityLabel(localized("關閉"))
+                    .accessibilityIdentifier("rss.web.close")
                 }
+            }
         }
     }
 }
@@ -38,60 +47,75 @@ struct RSSSourcePageScreen: View {
     @State private var isVisible = false
     @State private var displayScalePercent = 100
     @State private var webNavigation = RSSWebNavigationState()
+    private var isPrivateLocked: Bool {
+        let privacy = PrivacySettingsStore.shared
+        let _ = privacy.revision
+        return privacy.isRSSSourceLocked(source)
+    }
+
     var body: some View {
-        RSSSourcePageWebView(source: source, target: target, error: $error, loading: $loading, owner: owner,
-            webNavigation: webNavigation,
-            onAction: { request in
-                guard let owner else { throw RSSWebFailure.actionUnavailable }
-                try router.receive(request, source: source, owner: owner)
-            }, isActive: isVisible, displayScalePercent: displayScalePercent)
-            .id(reloadID)
-            .overlay(alignment: .top) {
-                if loading { ProgressView().padding(DSSpacing.md) }
-                if let error {
-                    VStack(spacing: DSSpacing.sm) {
-                        Text(error).font(DSFont.footnote)
-                        Button {
-                            webNavigation.reset()
-                            reloadID = UUID()
-                        } label: {
-                            Text(localized("重試")).frame(minWidth: DSLayout.minimumTapTarget, minHeight: DSLayout.minimumTapTarget)
+        let locked = isPrivateLocked
+        PrivateContentLockGate(isLocked: locked) {
+            RSSSourcePageWebView(source: source, target: target, error: $error, loading: $loading, owner: owner,
+                webNavigation: webNavigation,
+                onAction: { request in
+                    guard let owner else { throw RSSWebFailure.actionUnavailable }
+                    try router.receive(request, source: source, owner: owner)
+                }, isActive: isVisible, displayScalePercent: displayScalePercent)
+                .id(reloadID)
+                .overlay(alignment: .top) {
+                    if loading { ProgressView().padding(DSSpacing.md) }
+                    if let error {
+                        VStack(spacing: DSSpacing.sm) {
+                            Text(error).font(DSFont.footnote)
+                            Button {
+                                webNavigation.reset()
+                                reloadID = UUID()
+                            } label: {
+                                Text(localized("重試")).frame(minWidth: DSLayout.minimumTapTarget, minHeight: DSLayout.minimumTapTarget)
+                            }
+                            .accessibilityIdentifier("rss.web.retry")
                         }
-                        .accessibilityIdentifier("rss.web.retry")
+                        .padding(DSSpacing.md).background(DSColor.surface)
                     }
-                    .padding(DSSpacing.md).background(DSColor.surface)
                 }
-            }
-            .navigationTitle(title ?? source.name)
-            .toolbarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if webNavigation.canGoBack {
-                        Button { webNavigation.goBack() } label: {
-                            Image(systemName: "arrow.backward")
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if webNavigation.canGoBack {
+                            Button { webNavigation.goBack() } label: {
+                                Image(systemName: "arrow.backward")
+                                    .frame(minWidth: DSLayout.minimumTapTarget, minHeight: DSLayout.minimumTapTarget)
+                            }
+                            .accessibilityLabel(localized("網頁返回"))
+                            .accessibilityIdentifier("rss.web.back")
+                        }
+                        Menu {
+                            Picker(localized("網頁縮放"), selection: $displayScalePercent) {
+                                ForEach(RSSWebViewport.percentages, id: \.self) { percent in
+                                    Text(RSSWebViewport.label(percent)).tag(percent)
+                                }
+                            }
+                        } label: {
+                            Label(localized("網頁縮放"), systemImage: "plus.magnifyingglass")
+                                .labelStyle(.iconOnly)
                                 .frame(minWidth: DSLayout.minimumTapTarget, minHeight: DSLayout.minimumTapTarget)
                         }
-                        .accessibilityLabel(localized("網頁返回"))
-                        .accessibilityIdentifier("rss.web.back")
+                        .accessibilityLabel(String(format: localized("網頁縮放：%@"), RSSWebViewport.label(displayScalePercent)))
+                        .accessibilityIdentifier("rss.web.scale")
                     }
-                    Menu {
-                        Picker(localized("網頁縮放"), selection: $displayScalePercent) {
-                            ForEach(RSSWebViewport.percentages, id: \.self) { percent in
-                                Text(RSSWebViewport.label(percent)).tag(percent)
-                            }
-                        }
-                    } label: {
-                        Label(localized("網頁縮放"), systemImage: "plus.magnifyingglass")
-                            .labelStyle(.iconOnly)
-                            .frame(minWidth: DSLayout.minimumTapTarget, minHeight: DSLayout.minimumTapTarget)
-                    }
-                    .accessibilityLabel(String(format: localized("網頁縮放：%@"), RSSWebViewport.label(displayScalePercent)))
-                    .accessibilityIdentifier("rss.web.scale")
                 }
+        }
+        .navigationTitle(locked ? localized("私密內容") : (title ?? source.name))
+        .toolbarTitleDisplayMode(.inline)
+        .modifier(RSSWebActionPresentation(router: router, owner: owner))
+        .onChange(of: locked) { _, isNowLocked in
+            if isNowLocked {
+                router.destination = nil
+                router.cancelPending()
             }
-            .modifier(RSSWebActionPresentation(router: router, owner: owner))
-            .onAppear { isVisible = true }
-            .onDisappear { isVisible = false; router.cancelPending() }
+        }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false; router.cancelPending() }
     }
 }
 
@@ -171,8 +195,10 @@ struct RSSSourcePageWebView: UIViewRepresentable {
             context.coordinator.handledFindID = id
             view.findInteraction?.presentFindNavigator(showingReplace: false)
         }
-        guard context.coordinator.loaded != target || context.coordinator.loadedSource != source
-                || context.coordinator.loadedOwnerID != owner?.runtimeIdentity || context.coordinator.loadedArticleID != article?.id else { return }
+        guard context.coordinator.loaded != target
+                || context.coordinator.loadedSource?.matchesRuntimeContract(of: source) != true
+                || context.coordinator.loadedOwnerID != owner?.runtimeIdentity
+                || context.coordinator.loadedArticleID != article?.id else { return }
         context.coordinator.load(target, source: source, owner: owner, restoreScrollY: restoreScrollY, into: view,
                                  article: article, initialContext: initialRequestContext)
     }

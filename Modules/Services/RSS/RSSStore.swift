@@ -60,7 +60,7 @@ final class RSSStore: ObservableObject {
     private var runtimes: [String: [RuntimeReference]] = [:]
 
     func registerRuntime(_ value: RSSRuntimeState, source: RSSSource, ticket: RSSRequestTicket) -> Bool {
-        guard accepts(ticket), self.source(id: source.id) == source else { return false }
+        guard accepts(ticket), let current = self.source(id: source.id), current.matchesRuntimeContract(of: source) else { return false }
         var entries = (runtimes[source.id] ?? []).filter { $0.value != nil }
         if !entries.contains(where: { $0.value === value }) { entries.append(RuntimeReference(value)) }
         runtimes[source.id] = entries
@@ -75,18 +75,24 @@ final class RSSStore: ObservableObject {
     }
     @Published private var cachedArticlesBySource: [String: [RSSArticleRecord]] = [:] { didSet { contentRevision &+= 1 } }
     @Published private var articleStatuses: [String: RSSArticleStatus] = [:] { didSet { contentRevision &+= 1 } }
+    /// 隐私模式下远程搜索产生的条目 ID：仅限内存会话，即使退出隐私模式也绝不落盘，也不写入搜索词到状态文件。
+    private var ephemeralSearchArticleIDs: Set<String> = []
     var sourceBrowseRevision: UInt64 { configurationRevision &+ contentRevision }
+    var isPrivacyModeActive: Bool { privacyStore.isPrivacyModeActive }
     private var contentRevision: UInt64 = 0
     // 仅owner派生索引：避免状态动作逐次扫描全库；不持有另一份内容/状态。
     private var articleIndex = ArticleIndex()
     @Published private var feedMetadataBySource: [String: RSSFeedFetchMetadata] = [:]
 
     private let storageDirectory: URL
+    private let privacyStore: PrivacySettingsStore
     private var startup: Task<Void, Never>?
 
     init(storageDirectory: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!,
-         loadInBackground: Bool = false) {
+         loadInBackground: Bool = false,
+         privacyStore: PrivacySettingsStore = .shared) {
         self.storageDirectory = storageDirectory
+        self.privacyStore = privacyStore
         if loadInBackground {
             startup = Task {
                 let snapshot = await Self.readOnLaunch(storageDirectory)
@@ -163,7 +169,7 @@ final class RSSStore: ObservableObject {
             !articleIDs.contains(key) && !sourceIDs.contains(value.sourceID ?? "")
                 && !(legacyIDs.contains(key) && articleIndex.legacyIDs[key] == nil)
         }
-        PrivacySettingsStore.shared.setRSSSourcePrivate(false, sourceIDs: ids)
+        privacyStore.setRSSSourcePrivate(false, sourceIDs: ids)
         save()
     }
 
@@ -233,7 +239,7 @@ final class RSSStore: ObservableObject {
 
         let oldName = folders[index].name
         folders[index].name = newName
-        PrivacySettingsStore.shared.renameRSSGroup(from: oldName, to: newName)
+        privacyStore.renameRSSGroup(from: oldName, to: newName)
         for sourceIndex in sources.indices where sourceGroup(sources[sourceIndex].sourceGroup, matches: oldName) {
             let id = sources[sourceIndex].id
             mutateSources(invalidating: [id]) { sources[sourceIndex].sourceGroup = newName }
@@ -305,7 +311,8 @@ final class RSSStore: ObservableObject {
 
     @discardableResult
     func mergeFetchedItems(_ items: [RSSItem], for sourceID: String,
-                           scope: RSSArticleScope = .feed, append: Bool = false) -> [RSSArticleRecord] {
+                           scope: RSSArticleScope = .feed, append: Bool = false,
+                           privacyModeAtRequestStart: Bool = false) -> [RSSArticleRecord] {
         guard source(id: sourceID) != nil else { return [] }
         let scope = items.first?.scope ?? scope
         let items = items.map { $0.identified(sourceID: sourceID, scope: scope) }
@@ -368,10 +375,17 @@ final class RSSStore: ObservableObject {
         }
         let changedScope = mergedRecords.filter { ($0.scope ?? .feed) == scope }
         let previousScope = existingRecords.filter { ($0.scope ?? .feed) == scope }
+        let isEphemeralSearch = scope.kind == .search
+            && (privacyModeAtRequestStart || privacyStore.isPrivacyModeActive)
         if changedScope != previousScope {
             cachedArticlesBySource[sourceID] = mergedRecords
             indexArticles(mergedRecords, replacing: existingRecords, for: sourceID)
-            saveRefreshResult(.articles)
+            if isEphemeralSearch {
+                ephemeralSearchArticleIDs.formUnion(changedScope.map(\.id))
+            } else {
+                ephemeralSearchArticleIDs.subtract(changedScope.map(\.id))
+                saveRefreshResult(.articles)
+            }
         }
         guard hadExistingCache else { return [] }
         return mergedRecords.filter { record in
@@ -381,7 +395,8 @@ final class RSSStore: ObservableObject {
 
     @discardableResult
     func applyFeedResponse(_ response: RSSFeedResponse, for sourceID: String,
-                           scope: RSSArticleScope = .feed, append: Bool = false) -> [RSSArticleRecord] {
+                           scope: RSSArticleScope = .feed, append: Bool = false,
+                           privacyModeAtRequestStart: Bool = false) -> [RSSArticleRecord] {
         guard source(id: sourceID) != nil else { return [] }
         switch response {
         case .notModified:
@@ -398,7 +413,8 @@ final class RSSStore: ObservableObject {
                 saveRefreshResult(.feedMetadata)
                 applyFeedInfo(feedInfo, to: sourceID)
             }
-            return mergeFetchedItems(items, for: sourceID, scope: scope, append: append)
+            return mergeFetchedItems(items, for: sourceID, scope: scope, append: append,
+                                      privacyModeAtRequestStart: privacyModeAtRequestStart)
         }
     }
 
@@ -460,6 +476,7 @@ final class RSSStore: ObservableObject {
             for source in sources where !privacy.isPrivate(source) {
                 for (index, record) in (cache[source.id] ?? []).enumerated() {
                     guard let location = locations[record.id], location.sourceID == source.id, location.index == index else { continue }
+                    if record.scope?.kind == .search { continue }
                     let article = record.applying(status: statuses[record.id])
                     switch kind {
                     case .today: guard calendar.isDateInToday(article.pubDate ?? article.fetchedAt) else { continue }
@@ -472,6 +489,38 @@ final class RSSStore: ObservableObject {
             }
             records.sort { ($0.pubDate ?? $0.fetchedAt) > ($1.pubDate ?? $1.fetchedAt) }
             return records
+        }
+
+        @concurrent
+        func scopedArticles(sourceID: String, scope: RSSArticleScope) async -> [RSSArticleRecord] {
+            let records = cache[sourceID] ?? []
+            return SourcePerfTrace.span("rss.feed.scope", "main=\(Thread.isMainThread) articles=\(records.count)") {
+                var scoped: [RSSArticleRecord] = []
+                scoped.reserveCapacity(records.count)
+                for (index, record) in records.enumerated() {
+                    if Task.isCancelled { return [] }
+                    guard (record.scope ?? .feed) == scope,
+                          let location = locations[record.id], location.sourceID == sourceID,
+                          location.index == index else { continue }
+                    scoped.append(record.applying(status: statuses[record.id]))
+                }
+                return scoped
+            }
+        }
+
+        @concurrent
+        func hasArticles(sourceID: String, scope: RSSArticleScope) async -> Bool {
+            let records = cache[sourceID] ?? []
+            return SourcePerfTrace.span("rss.feed.scope-exists", "main=\(Thread.isMainThread) articles=\(records.count)") {
+                for (index, record) in records.enumerated() {
+                    if Task.isCancelled { return false }
+                    guard (record.scope ?? .feed) == scope,
+                          let location = locations[record.id], location.sourceID == sourceID,
+                          location.index == index else { continue }
+                    return true
+                }
+                return false
+            }
         }
 
         @concurrent
@@ -489,20 +538,30 @@ final class RSSStore: ObservableObject {
               locations: articleIndex.locations, privacy: privacy)
     }
 
+    func scopedArticles(for sourceID: String, scope: RSSArticleScope) async -> [RSSArticleRecord] {
+        await makeArticleSnapshot(privacy: privacyStore.rssPrivacySnapshot)
+            .scopedArticles(sourceID: sourceID, scope: scope)
+    }
+
+    func hasArticles(for sourceID: String, scope: RSSArticleScope) async -> Bool {
+        await makeArticleSnapshot(privacy: privacyStore.rssPrivacySnapshot)
+            .hasArticles(sourceID: sourceID, scope: scope)
+    }
+
     func timeline(for kind: RSSSmartFeedKind,
                   privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) async -> Timeline {
-        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        let effective = privacy ?? privacyStore.rssPrivacySnapshot
         return await makeArticleSnapshot(privacy: effective).timeline(for: kind)
     }
 
     func articles(for smartFeed: RSSSmartFeedKind,
                   privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> [RSSArticleRecord] {
-        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        let effective = privacy ?? privacyStore.rssPrivacySnapshot
         return makeArticleSnapshot(privacy: effective).ordered(for: smartFeed)
     }
 
     func allArticles(privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> [RSSArticleRecord] {
-        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        let effective = privacy ?? privacyStore.rssPrivacySnapshot
         return makeArticleSnapshot(privacy: effective).ordered(for: nil)
     }
 
@@ -526,16 +585,19 @@ final class RSSStore: ObservableObject {
         let articleId = article.id
         var status = self.status(for: articleId) ?? RSSArticleStatus(articleId: articleId)
         guard status.isRead != isRead else { return }
+        let isEphemeral = ephemeralSearchArticleIDs.contains(articleId)
         status.sourceID = article.sourceId
         status.identityVersion = RSSIdentity.version
-        status.scope = article.scope
+        status.scope = isEphemeral ? nil : article.scope
         status.isRead = isRead
         if isRead {
             status.lastOpenedAt = Date()
         }
         articleStatuses[articleId] = status
         updateCachedArticle(articleId: articleId, status: status, previousRead: !isRead)
-        save(.statuses)
+        if !isEphemeral {
+            save(.statuses)
+        }
         if isRead {
             RSSNotificationManager.shared.removeDeliveredNotification(articleID: articleId)
         }
@@ -575,7 +637,11 @@ final class RSSStore: ObservableObject {
     }
 
     func markAllRead(in folder: RSSFolder, isRead: Bool = true) {
-        let ids = sources(in: folder).flatMap { articles(for: $0.id).map(\.id) }
+        let privacy = privacyStore.rssPrivacySnapshot
+        let isPrivateGroup = privacy.isGroupPrivate(folder.name)
+        let ids = sources(in: folder)
+            .filter { isPrivateGroup || !privacy.isPrivate($0) }
+            .flatMap { articles(for: $0.id).map(\.id) }
         markAllRead(articleIDs: ids, isRead: isRead)
     }
 
@@ -624,19 +690,21 @@ final class RSSStore: ObservableObject {
         articleStatuses[article.id]?.isRead ?? article.isRead
     }
 
-    func unreadCount(for folder: RSSFolder) -> Int {
-        sources(in: folder).reduce(0) { partial, source in
-            partial + unreadCount(for: source.id)
+    func unreadCount(for folder: RSSFolder, privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> Int {
+        let effective = privacy ?? privacyStore.rssPrivacySnapshot
+        return sources(in: folder).reduce(0) { partial, source in
+            guard !effective.isPrivate(source) else { return partial }
+            return partial + unreadCount(for: source.id)
         }
     }
 
     func unreadCount(for smartFeed: RSSSmartFeedKind,
                      privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> Int {
-        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        let effective = privacy ?? privacyStore.rssPrivacySnapshot
         var count = 0
         for source in sources where !effective.isPrivate(source) {
             for (index, article) in (cachedArticlesBySource[source.id] ?? []).enumerated()
-                where articleIndex.locations[article.id]?.index == index && !isRead(article) {
+                where articleIndex.locations[article.id]?.index == index && article.scope?.kind != .search && !isRead(article) {
                 switch smartFeed {
                 case .today:
                     if Calendar.current.isDateInToday(article.pubDate ?? article.fetchedAt) { count += 1 }
@@ -651,20 +719,67 @@ final class RSSStore: ObservableObject {
     }
 
     func totalUnreadCount(privacy: PrivacySettingsStore.RSSPrivacySnapshot? = nil) -> Int {
-        let effective = privacy ?? PrivacySettingsStore.shared.rssPrivacySnapshot
+        let effective = privacy ?? privacyStore.rssPrivacySnapshot
         return sources.reduce(0) { partial, source in
             guard !effective.isPrivate(source) else { return partial }
             return partial + unreadCount(for: source.id)
         }
     }
 
-    /// 将源设为私密后清理已送达的新文章通知并同步刷新角标。
-    func pruneDeliveredNotifications(for sourceIDs: [String]) {
-        let articleIDs = sourceIDs.flatMap { (cachedArticlesBySource[$0] ?? []).map(\.id) }
-        if !articleIDs.isEmpty {
-            RSSNotificationManager.shared.removeDeliveredNotifications(articleIDs: articleIDs)
+    /// 后台计算未读角标并更新系统通知角标，避免在主线程遍历全部源与文章。
+    func refreshNotificationBadge() {
+        let sourcesSnapshot = sources
+        let unreadCountsSnapshot = articleIndex.unreadCounts
+        let privacy = privacyStore.rssPrivacySnapshot
+        Task.detached(priority: .utility) {
+            let unread = SourcePerfTrace.span("rss.badge.compute", "main=\(Thread.isMainThread) sources=\(sourcesSnapshot.count)") {
+                sourcesSnapshot.reduce(0) { partial, source in
+                    guard !privacy.isPrivate(source) else { return partial }
+                    return partial + unreadCountsSnapshot[source.id, default: 0]
+                }
+            }
+            RSSNotificationManager.shared.updateBadge(unreadCount: unread)
         }
-        RSSNotificationManager.shared.updateBadge(unreadCount: totalUnreadCount())
+    }
+
+    /// 将源设为私密后在后台收集文章 ID 并清理已送达的新文章通知，同时刷新角标。
+    func pruneDeliveredNotifications(for sourceIDs: [String]) {
+        guard !sourceIDs.isEmpty else {
+            refreshNotificationBadge()
+            return
+        }
+        let targetIDs = Set(sourceIDs)
+        let recordsBySource = targetIDs.compactMap { cachedArticlesBySource[$0] }
+        Task.detached(priority: .utility) {
+            let articleIDs = SourcePerfTrace.span("rss.notifications.prune", "main=\(Thread.isMainThread) sources=\(targetIDs.count)") {
+                recordsBySource.flatMap { $0.map(\.id) }
+            }
+            if !articleIDs.isEmpty {
+                RSSNotificationManager.shared.removeDeliveredNotifications(articleIDs: articleIDs)
+            }
+        }
+        refreshNotificationBadge()
+    }
+
+    func pruneDeliveredNotifications(forGroupNamed groupName: String) {
+        guard let targetKey = PrivacySettingsStore.canonicalGroupKey(groupName) else {
+            refreshNotificationBadge()
+            return
+        }
+        let sourcesSnapshot = sources
+        let articlesSnapshot = cachedArticlesBySource
+        Task.detached(priority: .utility) {
+            let articleIDs = SourcePerfTrace.span("rss.notifications.prune-group", "main=\(Thread.isMainThread) sources=\(sourcesSnapshot.count)") {
+                let targetIDs = sourcesSnapshot.compactMap { source -> String? in
+                    PrivacySettingsStore.canonicalGroupKey(source.sourceGroup) == targetKey ? source.id : nil
+                }
+                return targetIDs.flatMap { (articlesSnapshot[$0] ?? []).map(\.id) }
+            }
+            if !articleIDs.isEmpty {
+                RSSNotificationManager.shared.removeDeliveredNotifications(articleIDs: articleIDs)
+            }
+        }
+        refreshNotificationBadge()
     }
 
     func lastFetchedAt(for sourceID: String) -> Date? {
@@ -850,7 +965,7 @@ final class RSSStore: ObservableObject {
         guard let location = articleIndex.locations[articleId],
               let records = cachedArticlesBySource[location.sourceID], records.indices.contains(location.index) else { return }
         let old = records[location.index]
-        if let previousRead, previousRead != status.isRead {
+        if let previousRead, previousRead != status.isRead, old.scope?.kind != .search {
             articleIndex.unreadCounts[location.sourceID, default: 0] += status.isRead ? -1 : 1
         }
         cachedArticlesBySource[location.sourceID]?[location.index] = old.applying(status: status)
@@ -878,7 +993,7 @@ final class RSSStore: ObservableObject {
             for (index, record) in records.enumerated() {
                 if locations[record.id] == nil {
                     locations[record.id] = (sourceID, index)
-                    if !(statuses[record.id]?.isRead ?? record.isRead) { unread += 1 }
+                    if record.scope?.kind != .search, !(statuses[record.id]?.isRead ?? record.isRead) { unread += 1 }
                 }
                 if let legacy = record.legacyID { legacyIDs[legacy, default: []].insert(record.id) }
             }
@@ -1307,6 +1422,42 @@ final class RSSStore: ObservableObject {
         var writeFailure: (@Sendable (String) -> Bool)? = nil
     }
 
+    /// 清理隐私模式远程搜索的临时内存结果，退出来源页时调用。
+    func clearEphemeralSearchArticles(for sourceID: String) {
+        guard !ephemeralSearchArticleIDs.isEmpty,
+              let existing = cachedArticlesBySource[sourceID],
+              existing.contains(where: { ephemeralSearchArticleIDs.contains($0.id) }) else { return }
+        let kept = existing.filter { !ephemeralSearchArticleIDs.contains($0.id) }
+        let removedIDs = Set(existing.map(\.id)).subtracting(kept.map(\.id))
+        ephemeralSearchArticleIDs.subtract(removedIDs)
+        for id in removedIDs where articleStatuses[id]?.isFavorite != true {
+            articleStatuses[id] = nil
+        }
+        cachedArticlesBySource[sourceID] = kept
+        indexArticles(kept, replacing: existing, for: sourceID)
+    }
+
+    private func persistableArticlesSnapshot() -> [String: [RSSArticleRecord]] {
+        guard !ephemeralSearchArticleIDs.isEmpty else { return cachedArticlesBySource }
+        let ephemeral = ephemeralSearchArticleIDs
+        return cachedArticlesBySource.mapValues { records in
+            records.filter { !ephemeral.contains($0.id) }
+        }
+    }
+
+    private func persistableStatusesSnapshot() -> [String: RSSArticleStatus] {
+        guard !ephemeralSearchArticleIDs.isEmpty else { return articleStatuses }
+        let ephemeral = ephemeralSearchArticleIDs
+        return articleStatuses.filter { id, status in
+            !ephemeral.contains(id) || status.isFavorite
+        }.mapValues { status in
+            guard ephemeral.contains(status.articleId) else { return status }
+            var sanitized = status
+            sanitized.scope = nil
+            return sanitized
+        }
+    }
+
     private func drainPersistence() async {
         // 场景退出时给已排队的有限写入保留系统后台时间，不在主线程同步等待磁盘。
         let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "RSS persistence")
@@ -1319,8 +1470,8 @@ final class RSSStore: ObservableObject {
             var snapshot = DiskSnapshot(
                 sources: files.contains(.sources) ? sources : nil,
                 folders: files.contains(.folders) ? folders : nil,
-                articles: files.contains(.articles) ? cachedArticlesBySource : nil,
-                statuses: files.contains(.statuses) ? articleStatuses : nil,
+                articles: files.contains(.articles) ? persistableArticlesSnapshot() : nil,
+                statuses: files.contains(.statuses) ? persistableStatusesSnapshot() : nil,
                 metadata: files.contains(.feedMetadata) ? feedMetadataBySource : nil,
                 variables: files.contains(.variables) ? RSSRuntimeStateFile(values: sourceVariables, options: sourceOptionJSON) : nil,
                 directory: storageDirectory

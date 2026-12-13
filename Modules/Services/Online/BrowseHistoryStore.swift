@@ -23,11 +23,14 @@ final class BrowseHistoryStore: ObservableObject {
 
     @Published private(set) var entries: [BrowseHistoryEntry] = []
 
-    private let storageKey = "browseHistory.v1"
+    static let storageKey = "browseHistory.v1"
     private let maxEntries = 80
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
-    private init() { load() }
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        load()
+    }
 
     func record(title: String, url: String) {
         guard PrivacySettingsStore.shared.shouldRecordReadingHistory() else { return }
@@ -73,7 +76,7 @@ final class BrowseHistoryStore: ObservableObject {
     // MARK: - Persistence
 
     private func load() {
-        guard let data = defaults.data(forKey: storageKey),
+        guard let data = defaults.data(forKey: Self.storageKey),
               let decoded = try? JSONDecoder().decode([BrowseHistoryEntry].self, from: data)
         else { return }
         entries = decoded
@@ -81,6 +84,6 @@ final class BrowseHistoryStore: ObservableObject {
 
     private func save() {
         guard let data = try? JSONEncoder().encode(entries) else { return }
-        defaults.set(data, forKey: storageKey)
+        defaults.set(data, forKey: Self.storageKey)
     }
 }

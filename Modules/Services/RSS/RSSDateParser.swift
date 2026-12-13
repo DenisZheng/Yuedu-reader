@@ -2,23 +2,42 @@ import Foundation
 
 /// RSS 条目日期解析与展示格式化。保留源返回的混合原始文本，同时尽量提取可信日期用于排序。
 enum RSSDateParser {
+    private enum EmbeddedPatternKind: Sendable {
+        case iso8601WithTimeZone
+        case normalizedPOSIX(String)
+        case cjkYMD
+        case cjkMD
+    }
+
     private final class FormatterCache: @unchecked Sendable {
         private let lock = NSLock()
-        private let posixFormatters: [(String, DateFormatter)]
+        private let zonedPOSIXFormatters: [(String, DateFormatter)]
+        private let localPOSIXFormats: [String]
+        private let isoWithFraction: ISO8601DateFormatter
+        private let isoPlain: ISO8601DateFormatter
         private var localizedCache: [String: DateFormatter] = [:]
 
         init() {
-            let formats = [
+            let zonedFormats = [
                 "EEE, dd MMM yyyy HH:mm:ss Z",
                 "EEE, dd MMM yyyy HH:mm:ss zzz",
                 "EEE, d MMM yyyy HH:mm:ss Z",
                 "EEE, d MMM yyyy HH:mm:ss zzz",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXXXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                "yyyy-MM-dd'T'HH:mm:ssZ"
+            ]
+            zonedPOSIXFormatters = zonedFormats.map { format in
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.isLenient = false
+                formatter.dateFormat = format
+                return (format, formatter)
+            }
+            localPOSIXFormats = [
                 "yyyy-MM-dd HH:mm:ss",
                 "yyyy-MM-dd HH:mm",
-                "yyyy-MM-dd'T'HH:mm:ssZ",
-                "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-                "yyyy-MM-dd'T'HH:mm:ssXXXXX",
-                "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
                 "yyyy-MM-dd",
                 "yyyy/MM/dd HH:mm:ss",
                 "yyyy/MM/dd HH:mm",
@@ -30,18 +49,42 @@ enum RSSDateParser {
                 "dd/MM/yyyy",
                 "MM-dd HH:mm"
             ]
-            posixFormatters = formats.map { format in
-                let formatter = DateFormatter()
-                formatter.locale = Locale(identifier: "en_US_POSIX")
-                formatter.dateFormat = format
-                return (format, formatter)
-            }
+            let withFraction = ISO8601DateFormatter()
+            withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            isoWithFraction = withFraction
+            let plain = ISO8601DateFormatter()
+            plain.formatOptions = [.withInternetDateTime]
+            isoPlain = plain
         }
 
-        func parsePOSIX(_ value: String) -> (format: String, date: Date)? {
+        func parseISO8601(_ value: String) -> Date? {
             lock.lock()
             defer { lock.unlock() }
-            for (format, formatter) in posixFormatters {
+            return isoWithFraction.date(from: value) ?? isoPlain.date(from: value)
+        }
+
+        func parsePOSIX(_ value: String, timeZone: TimeZone) -> (format: String, date: Date)? {
+            lock.lock()
+            defer { lock.unlock() }
+            for (format, formatter) in zonedPOSIXFormatters {
+                if let date = formatter.date(from: value) {
+                    return (format, date)
+                }
+            }
+            for format in localPOSIXFormats {
+                let key = "posix|\(format)|\(timeZone.identifier)"
+                let formatter: DateFormatter
+                if let existing = localizedCache[key] {
+                    formatter = existing
+                } else {
+                    let created = DateFormatter()
+                    created.locale = Locale(identifier: "en_US_POSIX")
+                    created.isLenient = false
+                    created.timeZone = timeZone
+                    created.dateFormat = format
+                    localizedCache[key] = created
+                    formatter = created
+                }
                 if let date = formatter.date(from: value) {
                     return (format, date)
                 }
@@ -59,6 +102,7 @@ enum RSSDateParser {
             } else {
                 let created = DateFormatter()
                 created.locale = Locale(identifier: "en_US_POSIX")
+                created.isLenient = false
                 created.timeZone = timeZone
                 created.dateFormat = format
                 localizedCache[key] = created
@@ -92,76 +136,84 @@ enum RSSDateParser {
 
     private static let cache = FormatterCache()
 
+    private static func compileRegex(_ pattern: String, name: String) -> NSRegularExpression? {
+        do {
+            return try NSRegularExpression(pattern: pattern)
+        } catch {
+            AppLogger.error("RSSDateParser regex compile failed", context: ["pattern": name, "error": error.localizedDescription])
+            return nil
+        }
+    }
+
     private static let exactCJKPatterns: [(NSRegularExpression, Bool)] = {
-        let specs: [(String, Bool)] = [
-            (#"^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?$"#, true),
-            (#"^(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?$"#, false)
+        let specs: [(String, String, Bool)] = [
+            ("exactCJK.ymd", #"^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?$"#, true),
+            ("exactCJK.md", #"^(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?$"#, false)
         ]
-        return specs.compactMap { pattern, hasYear in
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return (regex, hasYear)
+        return specs.compactMap { name, pattern, hasYear in
+            compileRegex(pattern, name: name).map { ($0, hasYear) }
         }
     }()
 
-    private static let embeddedDateRegexes: [(NSRegularExpression, String)] = {
-        let specs: [(String, String)] = [
-            (#"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[T\s]\d{1,2}:\d{2}:\d{2})"#, "yyyy-M-d H:m:s"),
-            (#"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[T\s]\d{1,2}:\d{2})"#, "yyyy-M-d H:m"),
-            (#"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})"#, "yyyy-M-d"),
-            (#"(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?"#, "cjk-ymd"),
-            (#"(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?"#, "cjk-md")
+    private static let embeddedDateRegexes: [(NSRegularExpression, EmbeddedPatternKind)] = {
+        let specs: [(String, String, EmbeddedPatternKind)] = [
+            (
+                "embedded.isoTZ",
+                #"(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))"#,
+                .iso8601WithTimeZone
+            ),
+            ("embedded.ymdHms", #"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[T\s]\d{1,2}:\d{2}:\d{2})"#, .normalizedPOSIX("yyyy-M-d H:m:s")),
+            ("embedded.ymdHm", #"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[T\s]\d{1,2}:\d{2})"#, .normalizedPOSIX("yyyy-M-d H:m")),
+            ("embedded.ymd", #"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})"#, .normalizedPOSIX("yyyy-M-d")),
+            ("embedded.cjkYMD", #"(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?"#, .cjkYMD),
+            ("embedded.cjkMD", #"(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{2}))?"#, .cjkMD)
         ]
-        return specs.compactMap { pattern, format in
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return (regex, format)
+        return specs.compactMap { name, pattern, kind in
+            compileRegex(pattern, name: name).map { ($0, kind) }
         }
     }()
 
     private static let exactDayKeywordRegexes: [(NSRegularExpression, Int)] = {
-        let specs: [(String, Int)] = [
-            (#"^(?:今天|今日)\s*(\d{1,2}):(\d{2})$"#, 0),
-            (#"^(?:昨天|昨日)\s*(\d{1,2}):(\d{2})$"#, -1),
-            (#"^(?:前天)\s*(\d{1,2}):(\d{2})$"#, -2)
+        let specs: [(String, String, Int)] = [
+            ("exactDay.today", #"^(?:今天|今日)\s*(\d{1,2}):(\d{2})$"#, 0),
+            ("exactDay.yesterday", #"^(?:昨天|昨日)\s*(\d{1,2}):(\d{2})$"#, -1),
+            ("exactDay.dayBefore", #"^(?:前天)\s*(\d{1,2}):(\d{2})$"#, -2)
         ]
-        return specs.compactMap { pattern, offset in
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return (regex, offset)
+        return specs.compactMap { name, pattern, offset in
+            compileRegex(pattern, name: name).map { ($0, offset) }
         }
     }()
 
     private static let embeddedDayKeywordRegexes: [(NSRegularExpression, Int)] = {
-        let specs: [(String, Int)] = [
-            (#"(?:今天|今日)\s*(\d{1,2}):(\d{2})"#, 0),
-            (#"(?:昨天|昨日)\s*(\d{1,2}):(\d{2})"#, -1),
-            (#"(?:前天)\s*(\d{1,2}):(\d{2})"#, -2)
+        let specs: [(String, String, Int)] = [
+            ("embeddedDay.today", #"(?:今天|今日)\s*(\d{1,2}):(\d{2})"#, 0),
+            ("embeddedDay.yesterday", #"(?:昨天|昨日)\s*(\d{1,2}):(\d{2})"#, -1),
+            ("embeddedDay.dayBefore", #"(?:前天)\s*(\d{1,2}):(\d{2})"#, -2)
         ]
-        return specs.compactMap { pattern, offset in
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return (regex, offset)
+        return specs.compactMap { name, pattern, offset in
+            compileRegex(pattern, name: name).map { ($0, offset) }
         }
     }()
 
     private static let exactAgoRegexes: [(NSRegularExpression, Calendar.Component)] = {
-        let specs: [(String, Calendar.Component)] = [
-            (#"^(\d+)\s*(?:分钟前|分鐘前)$"#, .minute),
-            (#"^(\d+)\s*(?:小时前|小時前)$"#, .hour),
-            (#"^(\d+)\s*(?:天前|日前)$"#, .day)
+        let specs: [(String, String, Calendar.Component)] = [
+            ("exactAgo.min", #"^(\d+)\s*(?:分钟前|分鐘前)$"#, .minute),
+            ("exactAgo.hour", #"^(\d+)\s*(?:小时前|小時前)$"#, .hour),
+            ("exactAgo.day", #"^(\d+)\s*(?:天前|日前)$"#, .day)
         ]
-        return specs.compactMap { pattern, component in
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return (regex, component)
+        return specs.compactMap { name, pattern, component in
+            compileRegex(pattern, name: name).map { ($0, component) }
         }
     }()
 
     private static let embeddedAgoRegexes: [(NSRegularExpression, Calendar.Component)] = {
-        let specs: [(String, Calendar.Component)] = [
-            (#"(\d+)\s*(?:分钟前|分鐘前)"#, .minute),
-            (#"(\d+)\s*(?:小时前|小時前)"#, .hour),
-            (#"(\d+)\s*(?:天前|日前)"#, .day)
+        let specs: [(String, String, Calendar.Component)] = [
+            ("embeddedAgo.min", #"(\d+)\s*(?:分钟前|分鐘前)"#, .minute),
+            ("embeddedAgo.hour", #"(\d+)\s*(?:小时前|小時前)"#, .hour),
+            ("embeddedAgo.day", #"(\d+)\s*(?:天前|日前)"#, .day)
         ]
-        return specs.compactMap { pattern, component in
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return (regex, component)
+        return specs.compactMap { name, pattern, component in
+            compileRegex(pattern, name: name).map { ($0, component) }
         }
     }()
 
@@ -217,8 +269,19 @@ enum RSSDateParser {
         return cache.format(date: date, template: sameYear ? "Md" : "yMd", fixedFormat: nil, locale: locale, timeZone: calendar.timeZone)
     }
 
+    private static func strictDate(from comps: DateComponents, calendar: Calendar) -> Date? {
+        var check = comps
+        check.calendar = calendar
+        check.timeZone = calendar.timeZone
+        guard check.isValidDate(in: calendar) else { return nil }
+        return calendar.date(from: check)
+    }
+
     private static func parseExact(_ value: String, now: Date, calendar: Calendar) -> Date? {
-        if let (format, date) = cache.parsePOSIX(value) {
+        if let iso = cache.parseISO8601(value) {
+            return iso
+        }
+        if let (format, date) = cache.parsePOSIX(value, timeZone: calendar.timeZone) {
             if format == "MM-dd HH:mm" {
                 return adjustMissingYear(date, now: now, calendar: calendar)
             }
@@ -252,7 +315,7 @@ enum RSSDateParser {
                 if match.numberOfRanges >= 7, match.range(at: 6).location != NSNotFound {
                     comps.second = Int(nsText.substring(with: match.range(at: 6)))
                 }
-                return calendar.date(from: comps)
+                return strictDate(from: comps, calendar: calendar)
             } else {
                 guard match.numberOfRanges >= 3,
                       let month = Int(nsText.substring(with: match.range(at: 1))),
@@ -262,7 +325,7 @@ enum RSSDateParser {
                     comps.hour = Int(nsText.substring(with: match.range(at: 3)))
                     comps.minute = Int(nsText.substring(with: match.range(at: 4)))
                 }
-                if let date = calendar.date(from: comps) {
+                if let date = strictDate(from: comps, calendar: calendar) {
                     return adjustMissingYear(date, now: now, calendar: calendar)
                 }
             }
@@ -294,12 +357,13 @@ enum RSSDateParser {
                match.numberOfRanges >= 3,
                let hour = Int(nsText.substring(with: match.range(at: 1))),
                let minute = Int(nsText.substring(with: match.range(at: 2))),
+               (0...23).contains(hour), (0...59).contains(minute),
                let baseDay = calendar.date(byAdding: .day, value: dayOffset, to: now) {
                 var comps = calendar.dateComponents([.year, .month, .day], from: baseDay)
                 comps.hour = hour
                 comps.minute = minute
                 comps.second = 0
-                return calendar.date(from: comps)
+                return strictDate(from: comps, calendar: calendar)
             }
         }
 
@@ -317,9 +381,16 @@ enum RSSDateParser {
     private static func parseEmbeddedDate(_ text: String, now: Date, calendar: Calendar) -> Date? {
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
-        for (regex, format) in embeddedDateRegexes {
+        for (regex, kind) in embeddedDateRegexes {
             guard let match = regex.firstMatch(in: text, range: fullRange) else { continue }
-            if format == "cjk-ymd" {
+            switch kind {
+            case .iso8601WithTimeZone:
+                let rawMatch = nsText.substring(with: match.range(at: 1))
+                    .replacingOccurrences(of: " ", with: "T")
+                if let date = cache.parseISO8601(rawMatch) ?? cache.parsePOSIX(rawMatch, timeZone: calendar.timeZone)?.date {
+                    return date
+                }
+            case .cjkYMD:
                 guard match.numberOfRanges >= 4,
                       let year = Int(nsText.substring(with: match.range(at: 1))),
                       let month = Int(nsText.substring(with: match.range(at: 2))),
@@ -329,8 +400,8 @@ enum RSSDateParser {
                     comps.hour = Int(nsText.substring(with: match.range(at: 4)))
                     comps.minute = Int(nsText.substring(with: match.range(at: 5)))
                 }
-                if let date = calendar.date(from: comps) { return date }
-            } else if format == "cjk-md" {
+                if let date = strictDate(from: comps, calendar: calendar) { return date }
+            case .cjkMD:
                 guard match.numberOfRanges >= 3,
                       let month = Int(nsText.substring(with: match.range(at: 1))),
                       let day = Int(nsText.substring(with: match.range(at: 2))) else { continue }
@@ -339,10 +410,10 @@ enum RSSDateParser {
                     comps.hour = Int(nsText.substring(with: match.range(at: 3)))
                     comps.minute = Int(nsText.substring(with: match.range(at: 4)))
                 }
-                if let date = calendar.date(from: comps) {
+                if let date = strictDate(from: comps, calendar: calendar) {
                     return adjustMissingYear(date, now: now, calendar: calendar)
                 }
-            } else {
+            case .normalizedPOSIX(let format):
                 let rawMatch = nsText.substring(with: match.range(at: 1))
                     .replacingOccurrences(of: "/", with: "-")
                     .replacingOccurrences(of: ".", with: "-")

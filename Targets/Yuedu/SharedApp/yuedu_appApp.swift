@@ -396,14 +396,17 @@ struct yuedu_appApp: App {
                     // Here, not in the app delegate: in a scene-based app UIKit never
                     // calls `applicationDidEnterBackground`, so the badge and the next
                     // RSS refresh were only ever set at launch.
-                    RSSNotificationManager.shared.updateBadge(unreadCount: RSSStore.shared.totalUnreadCount())
+                    RSSStore.shared.refreshNotificationBadge()
                     RSSBackgroundRefresh.shared.schedule()
                 case .active: DiagnosticLog.shared.noteBecameActive()
                 default: break
                 }
                 // Inactive, not only background: the app switcher kills the app
                 // while it is inactive, before a debounced shelf save has run.
-                if newPhase != .active { bookStore.flushPendingMetadataSave() }
+                if newPhase != .active {
+                    bookStore.flushPendingMetadataSave()
+                    PrivacySettingsStore.shared.flushPendingWrites()
+                }
                 // Pick up sources shared while the app was backgrounded.
                 if newPhase == .active {
                     Task { await PublicLibraryAvailability.shared.refresh() }

@@ -8,11 +8,14 @@ enum RSSFeedRefreshService {
     @discardableResult
     static func apply(_ fetcher: RSSFetcher, source: RSSSource, ticket: RSSRequestTicket, store: RSSStore,
                       scope: RSSArticleScope = .feed, append: Bool = false,
+                      privacyModeAtRequestStart: Bool = false,
                       notify: @MainActor ([RSSArticleRecord], RSSSource) -> Void = { RSSNotificationManager.shared.notifyNewArticles($0, source: $1) }) -> Bool {
-        guard !Task.isCancelled, fetcher.error == nil, store.accepts(ticket), store.source(id: source.id) == source,
+        guard !Task.isCancelled, fetcher.error == nil, store.accepts(ticket),
+              let latestSource = store.source(id: source.id), latestSource.matchesRuntimeContract(of: source),
               let response = fetcher.response else { return false }
         store.applyResolvedFeedURL(fetcher.resolvedFeedURL, homepageURL: fetcher.resolvedHomepageURL, to: source.id)
-        let added = store.applyFeedResponse(response, for: source.id, scope: scope, append: append)
+        let added = store.applyFeedResponse(response, for: source.id, scope: scope, append: append,
+                                             privacyModeAtRequestStart: privacyModeAtRequestStart)
         notify(added, store.source(id: source.id) ?? source)
         return true
     }
@@ -21,6 +24,7 @@ enum RSSFeedRefreshService {
     static func refreshAll(
         store: RSSStore = .shared,
         sourceIDs: Set<String>? = nil,
+        privacy: PrivacySettingsStore = .shared,
         makeFetcher: @MainActor () -> RSSFetcher = { RSSFetcher() },
         notify: @MainActor ([RSSArticleRecord], RSSSource) -> Void = {
             RSSNotificationManager.shared.notifyNewArticles($0, source: $1)
@@ -30,7 +34,7 @@ enum RSSFeedRefreshService {
         await store.waitUntilLoaded()
         guard !Task.isCancelled else { return false }
         let succeeded = await store.performRefreshBatch {
-            await refreshEach(store: store, sourceIDs: sourceIDs, makeFetcher: makeFetcher, notify: notify, onProgress: onProgress)
+            await refreshEach(store: store, sourceIDs: sourceIDs, privacy: privacy, makeFetcher: makeFetcher, notify: notify, onProgress: onProgress)
         }
         return succeeded && !store.persistenceFailed
     }
@@ -38,11 +42,15 @@ enum RSSFeedRefreshService {
     private static func refreshEach(
         store: RSSStore,
         sourceIDs: Set<String>?,
+        privacy: PrivacySettingsStore,
         makeFetcher: @MainActor () -> RSSFetcher,
         notify: @MainActor ([RSSArticleRecord], RSSSource) -> Void,
         onProgress: @MainActor (Int, Int) -> Void
     ) async -> Bool {
-        let sources = store.sources.filter { $0.enabled && !$0.opensAsWebPage && (sourceIDs?.contains($0.id) ?? true) }
+        let sources = store.sources.filter {
+            $0.enabled && !$0.opensAsWebPage && !privacy.isRSSSourceLocked($0)
+                && (sourceIDs?.contains($0.id) ?? true)
+        }
         onProgress(0, sources.count)
         var succeeded = true
         for (index, source) in sources.enumerated() {
@@ -58,7 +66,8 @@ enum RSSFeedRefreshService {
                                      metadata: current.hasSortCategories || current.isLegadoRuleBased ? nil : store.feedMetadata(for: source.id),
                                      owner: store, resolveEntry: false)
             guard !Task.isCancelled else { return false }
-            guard store.accepts(ticket), let refreshedSource = store.source(id: source.id), refreshedSource == current else {
+            guard store.accepts(ticket), let refreshedSource = store.source(id: source.id),
+                  refreshedSource.matchesRuntimeContract(of: current) else {
                 onProgress(index + 1, sources.count)
                 continue
             }
