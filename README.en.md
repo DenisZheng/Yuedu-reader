@@ -1,6 +1,6 @@
 # Yuedu
 
-> 当前仓库是独立 iOS Fork **LegadoPro**。[3.0.6（11）更新说明](docs/release-notes/legadopro-3.0.6.md)涵盖 RSS 日期解析与源内排序、搜索／阅读历史隐私控制、私密源与分组、临时隐私模式及生物识别锁。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。本版暂停 iCloud，下方上游发行链接不提供本 Fork 的安装包。
+> This repository is the independent, unofficial iOS fork **LegadoPro**, based on Yuedu Reader. Version [3.0.6 (build 11)](docs/release-notes/legadopro-3.0.6.md) adds RSS date parsing and per-feed sorting, privacy controls for search and reading history, private sources and groups, temporary privacy mode, and biometric locking. See the [current project status](docs/legado-alignment/STATUS.md) for verified scope. iCloud sync is paused in this fork's current release.
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
@@ -17,11 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://apps.apple.com/app/id6772972358">
-    <img src="https://img.shields.io/badge/App%20Store-Download-0D96F6?logo=apple&logoColor=white" alt="Download on the App Store">
-  </a>
-  <a href="https://testflight.apple.com/join/K37t7nXp">
-    <img src="https://img.shields.io/badge/TestFlight-Beta-0D96F6?logo=apple&logoColor=white" alt="Join the TestFlight beta">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.6-2ea44f?logo=github" alt="GitHub Release 3.0.6">
   </a>
   <a href="https://iosdevweekly.com/issues/751">
     <img src="https://img.shields.io/badge/Featured%20in-iOS%20Dev%20Weekly%20%23751-FF6600" alt="Featured in iOS Dev Weekly #751">
@@ -42,7 +39,17 @@ Yuedu is an open-source reading application focused on a high-quality local and 
 | **Content** | Local library · WebDAV · OPDS · Calibre · RSS · Sources (Legado format, including video) · Modules · Public-domain libraries (Project Gutenberg, Aozora Bunko) |
 | **Discover** | An Explore home you arrange yourself · One search across your shelf, sources, remote libraries and modules · A Book Details page for every work · AI Picks |
 | **Reading** | Vertical writing · Full-book search · Text-to-speech · Themes and theme packs · Highlights and notes · Bookmarks |
-| **More** | Reading statistics · iCloud sync · Widgets · iPad and iPhone landscape |
+| **More** | Reading statistics · WebDAV sync · Widgets · iPad and iPhone landscape; iCloud is currently paused in this fork |
+
+## Download
+
+**Current version: LegadoPro 3.0.6 (build 11)**
+
+- [GitHub Release and release notes](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6)
+- [Download unsigned IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.6/LegadoPro-unsigned.ipa)
+- [SHA-256 checksum](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.6/LegadoPro-unsigned.ipa.sha256)
+
+The IPA is unsigned and must be signed with your own certificate and provisioning profile before installation. It is not an App Store, Ad Hoc, or TestFlight package. Verify the download with `shasum -a 256 -c LegadoPro-unsigned.ipa.sha256`.
 
 ## Why CoreText, not WebView
 
@@ -88,13 +95,13 @@ cd Yuedu-reader
 open Yuedu-Reader.xcodeproj
 ```
 
-Select the `Reader-Fork-Dev` scheme and a simulator (or your device). This Fork no longer needs `GoogleService-Info.plist`, Google/Firebase accounts, or purchase entitlements. Device installation and iCloud capabilities still require your own signing configuration.
+Select the `Reader-Fork-Dev` scheme and a simulator (or your device). This Fork no longer needs `GoogleService-Info.plist`, Google/Firebase accounts, or purchase entitlements. Device installation requires your own signing configuration. iCloud sync is paused in the current fork release.
 
 The **Build unsigned iOS IPA** GitHub Action is manual-only (`workflow_dispatch`): no PR or Push builds. It archives a Release device build and produces an unsigned IPA for later signing; it does not publish a release or replace the staged RSS tests. Publicly redistributed forks must use distinct branding and must not imply official endorsement.
 
-## Official App Store build
+## Upstream App Store version
 
-The source code is open source. The App Store version is the official build maintained, signed, reviewed, distributed, and supported by the project owner. Its purchase price supports ongoing development and release maintenance.
+The App Store listing belongs to the upstream Yuedu project. This fork is distributed separately as source code and an unsigned IPA through its own GitHub Releases; it is not the upstream App Store or TestFlight build.
 
 ## Documentation
 
