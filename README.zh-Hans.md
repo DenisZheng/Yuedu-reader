@@ -1,6 +1,6 @@
 # Yuedu
 
-> 当前仓库是独立 iOS Fork **LegadoPro**。[3.0.6（11）更新说明](docs/release-notes/legadopro-3.0.6.md)涵盖 RSS 日期解析与源内排序、搜索／阅读历史隐私控制、私密源与分组、临时隐私模式及生物识别锁。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。本版暂停 iCloud，下方上游发行链接不提供本 Fork 的安装包。
+> 当前仓库是基于 Yuedu Reader 的独立、非官方 iOS Fork **LegadoPro**。[3.0.6（11）更新说明](docs/release-notes/legadopro-3.0.6.md)涵盖 RSS 日期解析与源内排序、搜索／阅读历史隐私控制、私密源与分组、临时隐私模式及生物识别锁。当前版本暂停 iCloud；本 Fork 的未签名 IPA 请从 [GitHub Release](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6) 获取，安装前需要自行签名。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
@@ -13,15 +13,12 @@
 <p align="center">
   <a href="README.zh-Hans.md">简体中文</a> ·
   <a href="README.zh-Hant.md">繁體中文</a> ·
-  <a href="README.md">English</a>
+  <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
-  <a href="https://apps.apple.com/app/id6772972358">
-    <img src="https://img.shields.io/badge/App%20Store-下载-0D96F6?logo=apple&logoColor=white" alt="从 App Store 下载">
-  </a>
-  <a href="https://testflight.apple.com/join/K37t7nXp">
-    <img src="https://img.shields.io/badge/TestFlight-测试版-0D96F6?logo=apple&logoColor=white" alt="加入 TestFlight 测试">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.6-2ea44f?logo=github" alt="GitHub Release 3.0.6">
   </a>
   <a href="https://iosdevweekly.com/issues/751">
     <img src="https://img.shields.io/badge/iOS%20Dev%20Weekly-%23751%20收录-FF6600" alt="获 iOS Dev Weekly #751 收录">

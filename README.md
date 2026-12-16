@@ -1,86 +1,74 @@
-# Yuedu
-
-> 当前仓库是独立 iOS Fork **LegadoPro**。[3.0.6（11）更新说明](docs/release-notes/legadopro-3.0.6.md)涵盖 RSS 日期解析与源内排序、搜索／阅读历史隐私控制、私密源与分组、临时隐私模式及生物识别锁。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。本版暂停 iCloud，下方上游发行链接不提供本 Fork 的安装包。
+# 阅读 Yuedu · LegadoPro
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
 </p>
 
 <p align="center">
-  Apple Books-inspired open-source reader for iOS.
+
+**面向中文阅读与网文用户的原生 iOS 阅读器**
+
+以 SwiftUI 与 CoreText 构建，支持 Legado 格式书源、RSS 订阅和多种本地阅读格式。
+
 </p>
 
 <p align="center">
-  <a href="README.zh-Hans.md">简体中文</a> ·
-  <a href="README.zh-Hant.md">繁體中文</a> ·
-  <a href="README.md">English</a>
+  **简体中文** · [繁體中文](README.zh-Hant.md) · [English](README.en.md)
 </p>
 
 <p align="center">
-  <a href="https://apps.apple.com/app/id6772972358">
-    <img src="https://img.shields.io/badge/App%20Store-Download-0D96F6?logo=apple&logoColor=white" alt="Download on the App Store">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.6-2ea44f?logo=github" alt="GitHub Release 3.0.6">
   </a>
-  <a href="https://testflight.apple.com/join/K37t7nXp">
-    <img src="https://img.shields.io/badge/TestFlight-Beta-0D96F6?logo=apple&logoColor=white" alt="Join the TestFlight beta">
-  </a>
-  <a href="https://iosdevweekly.com/issues/751">
-    <img src="https://img.shields.io/badge/Featured%20in-iOS%20Dev%20Weekly%20%23751-FF6600" alt="Featured in iOS Dev Weekly #751">
-  </a>
-  <img src="https://img.shields.io/badge/iOS-17.0%2B-000000?logo=apple&logoColor=white" alt="iOS 17.0+">
-  <img src="https://img.shields.io/badge/license-MPL--2.0-blue" alt="MPL 2.0 License">
+  <img src="https://img.shields.io/badge/iOS-17.0%2B-000000?logo=apple" alt="iOS 17.0+">
+  <img src="https://img.shields.io/badge/Swift-6-orange?logo=swift" alt="Swift 6">
+  <img src="https://img.shields.io/badge/License-MPL--2.0-blue" alt="MPL 2.0">
 </p>
 
-> Featured in [iOS Dev Weekly #751](https://iosdevweekly.com/issues/751) — [*From WebView to CoreText: Building a Native EPUB Reader for iOS*](https://yuedureader.com/2026/05/20/from-webview-to-coretext/).
+> 本仓库是基于 Yuedu Reader 的独立、非官方 iOS Fork，应用名称为 **LegadoPro**。项目保留原作者版权与许可证声明，独立维护 iOS 功能和发布；不代表上游官方版本或获得上游背书。
 
-Yuedu is an open-source reading application focused on a high-quality local and open reading experience. One app for EPUB, Kindle files, PDF, comics, audiobooks, RSS, and open catalogs — books are rendered natively with CoreText, not in a WebView.
+## 项目简介
 
-## Features
+LegadoPro 面向习惯使用中文网络书源的阅读用户，将本地阅读、Legado 格式书源与 RSS 订阅整合在 iPhone 和 iPad 上。阅读页面使用 Apple CoreText 原生排版，支持精细分页、中文竖排、文本选择和朗读同步。
 
-| | |
-|:--|:--|
-| **Formats** | EPUB3 · MOBI / AZW3 · PDF · TXT · Markdown · CBZ comics · Audiobooks |
-| **Content** | Local library · WebDAV · OPDS · Calibre · RSS · Sources (Legado format, including video) · Modules · Public-domain libraries (Project Gutenberg, Aozora Bunko) |
-| **Discover** | An Explore home you arrange yourself · One search across your shelf, sources, remote libraries and modules · A Book Details page for every work · AI Picks |
-| **Reading** | Vertical writing · Full-book search · Text-to-speech · Themes and theme packs · Highlights and notes · Bookmarks |
-| **More** | Reading statistics · iCloud sync · Widgets · iPad and iPhone landscape |
+## 主要功能
 
-## Why CoreText, not WebView
+| 类别 | 支持内容 |
+| --- | --- |
+| **书源与网文** | Legado 格式书源、规则解析、搜索、书籍详情、章节阅读；兼容能力以项目书源指南和实际站点验证为准 |
+| **RSS 订阅** | 独立订阅入口、Feed / Atom / JSON Feed、规则源、分类、搜索、分页、文章阅读、源内排序 |
+| **本地阅读** | EPUB、MOBI / AZW3、PDF、TXT、Markdown、CBZ 漫画与有声书 |
+| **阅读体验** | CoreText 原生渲染、中文竖排、主题、书签、高亮、笔记、全书搜索与语音朗读 |
+| **隐私管理** | 搜索与阅读历史控制、私密书源和分组、临时隐私模式、生物识别锁及后台预览遮罩 |
+| **书库与同步** | 本地书库、WebDAV、OPDS、Calibre；当前版本暂停 iCloud 同步 |
 
-Most readers wrap content in a WebView. Yuedu renders every page with CoreText, which gives precise pagination, true CJK vertical writing, frame-accurate text-to-speech sync, and native text selection — at native performance. The full story is in [*From WebView to CoreText*](https://yuedureader.com/2026/05/20/from-webview-to-coretext/).
+## 下载
 
-## Architecture
+**当前版本：LegadoPro 3.0.6（构建号 11）**
 
+- [GitHub Release 与更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6)
+- [下载未签名 IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.6/LegadoPro-unsigned.ipa)
+- [下载 SHA-256 校验文件](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.6/LegadoPro-unsigned.ipa.sha256)
+
+当前 Release 提供未签名 IPA。安装到 iPhone/iPad 前需要使用自己的证书和 provisioning profile 完成签名；它不是可直接安装的 App Store、Ad Hoc 或 TestFlight 包。下载后可在文件所在目录运行：
+
+```bash
+shasum -a 256 -c LegadoPro-unsigned.ipa.sha256
 ```
-UI (SwiftUI)
-  ↓
-Reader (CoreText)
-  ↓
-Parsers (EPUB / MOBI → EPUB / PDF / TXT / Markdown / CBZ / RSS / Audio)
-  ↓
-Content (Local · Sources · Modules · OPDS / WebDAV / Calibre)
-  ↓
-Storage (local-first) · Sync (iCloud / WebDAV)
-```
 
-## Repository layout
+## 文档
 
-| Folder | Contents |
-|:--|:--|
-| `Modules/` | App source: `Core` (reader engine, parsers, rule engine), `Services` (library, sync, network), `Features` (SwiftUI screens), `SharedUI` (design system) |
-| `Targets/` | App entry point, dependency setup, and the iPad shell |
-| `Widget/`, `ShareExtension/` | Home Screen widget and share extension |
-| `Resources/` | Asset catalog, localized strings (`zh-Hant`, `zh-Hans`, `en`, `ja`, `ko`), and the bundled official modules |
-| `Packages/` | Local Swift packages (`CLexbor`, `SwiftSoup`) |
-| `Tests/` | Unit tests (`Tests/iOS`), UI tests (`Tests/iOS-UI`), and their fixtures |
-| `docs/` | User guides, CoreText docs, release notes, and the layout corpora the tests read |
-| `Technotes/` | Design notes and post-mortems |
-| `gateway/` | Legacy upstream gateway reference, not connected to the Fork; Firebase functions/configuration and the catalog-publishing workflow have been removed |
-| `scripts/` | Simulator, test, localization, and catalog tooling |
-| `xcconfig/`, `Configuration/`, `ci_scripts/` | Build settings, the StoreKit test configuration, and the Xcode Cloud script |
+- **[简体中文完整说明](README.zh-Hans.md)**：功能细节、构建方法、书源指南和开发文档。
+- [繁體中文說明](README.zh-Hant.md)
+- [项目当前状态与验证范围](docs/legado-alignment/STATUS.md)
+- [3.0.6 更新说明](docs/release-notes/legadopro-3.0.6.md)
+- [Legado 书源使用指南](docs/book-source/quickstart.zh-Hans.md)
+- [RSS 与功能对齐文档](docs/legado-alignment/implementation-plan.md)
+- [手动构建未签名 IPA](docs/manual-ipa-build.md)
 
-## Build
+## 构建
 
-**Requirements:** iOS 17.0+ · Swift 6 language mode · a Swift 6.2+ toolchain for the local packages. CI targets the stable `macos-26` runner's default Xcode; it is not pinned to the developer's local Xcode 27.x. See the [manual IPA build guide](docs/manual-ipa-build.md) for SDK compatibility and validation limits.
+需要 iOS 17.0+、Swift 6 语言模式，以及 Swift 6.2+ 工具链。
 
 ```bash
 git clone https://github.com/DenisZheng/Yuedu-reader.git
@@ -88,34 +76,10 @@ cd Yuedu-reader
 open Yuedu-Reader.xcodeproj
 ```
 
-Select the `Reader-Fork-Dev` scheme and a simulator (or your device). This Fork no longer needs `GoogleService-Info.plist`, Google/Firebase accounts, or purchase entitlements. Device installation and iCloud capabilities still require your own signing configuration.
+选择 `Reader-Fork-Dev` scheme。更多构建、测试和签名说明见[完整中文文档](README.zh-Hans.md)。
 
-The **Build unsigned iOS IPA** GitHub Action is manual-only (`workflow_dispatch`): no PR or Push builds. It archives a Release device build and produces an unsigned IPA for later signing; it does not publish a release or replace the staged RSS tests. Publicly redistributed forks must use distinct branding and must not imply official endorsement.
+## 许可证与品牌
 
-## Official App Store build
+源代码采用 [Mozilla Public License 2.0](LICENSE)，第三方组件遵循各自许可证。Yuedu／阅读名称、图标、Logo、截图等品牌素材不包含在 MPL 授权范围内，详见 [TRADEMARKS.md](TRADEMARKS.md) 和 [LICENSING.md](LICENSING.md)。
 
-The source code is open source. The App Store version is the official build maintained, signed, reviewed, distributed, and supported by the project owner. Its purchase price supports ongoing development and release maintenance.
-
-## Documentation
-
-### User guides
-
-- **Sources (Legado format):** [Guide index](docs/book-source/README.md) · [常见症状对照表](docs/book-source/troubleshooting.zh-Hans.md) — import, five-stage validation, rule debugger, syntax cheat sheet, differences from Legado, and symptom→fix troubleshooting.
-- **Modules:** [模組開發文件](docs/modules/README.md) (Traditional Chinese) — the JSON format behind lists, search, ISBN lookup, and in-app reading. The built-in official modules use the same format, so they double as examples.
-- **Battery SVG templates:** [English](docs/reader-overlay/BatterySVG.en.md) · [简体中文](docs/reader-overlay/BatterySVG.zh-Hans.md) · [繁體中文](docs/reader-overlay/BatterySVG.zh-Hant.md) — template format, dynamic markers, supported SVG subset, and import troubleshooting.
-- **Release notes:** [3.0.1](docs/release-notes/3.0.1.md) · [3.0.0](docs/release-notes/3.0.0.md) (Traditional Chinese).
-
-### Developer reference
-
-- [CoreText documentation](docs/coretext/README.md) — reader architecture, rendering pipeline, interaction, and vertical writing.
-- [UI design guidelines](docs/design.md) (Traditional Chinese) — HIG-native layout, title rules, and the VoiceOver checklist.
-- [EPUB compatibility checklist](docs/epub-compatibility-checklist.md) — implementation and regression checklist.
-- [Project architecture](Technotes/Architecture.md) — modules, data flow, and technical boundaries.
-
-## Contributing
-
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for conventions and the PR process.
-
-## License
-
-Source code is licensed under the [Mozilla Public License 2.0](LICENSE). The Yuedu name, app icon, logo, screenshots, and other brand assets are not licensed under the MPL; see [TRADEMARKS.md](TRADEMARKS.md). Versions released before the license transition remain available under the license that applied when they were published; see [LICENSING.md](LICENSING.md).
+本项目为独立 Fork。公开再分发时请使用独立品牌，不要暗示上游官方认可。
