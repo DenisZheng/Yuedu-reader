@@ -1,6 +1,6 @@
 # Yuedu
 
-> 当前仓库是独立 iOS Fork **LegadoPro**。[3.0.6（11）更新说明](docs/release-notes/legadopro-3.0.6.md)涵盖 RSS 日期解析与源内排序、搜索／阅读历史隐私控制、私密源与分组、临时隐私模式及生物识别锁。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。本版暂停 iCloud，下方上游发行链接不提供本 Fork 的安装包。
+> 此倉庫是基於 Yuedu Reader 的獨立、非官方 iOS Fork **LegadoPro**。[3.0.6（11）更新說明](docs/release-notes/legadopro-3.0.6.md)涵蓋 RSS 日期解析與來源內排序、搜尋／閱讀歷史隱私控制、私密來源與群組、暫時隱私模式及生物辨識鎖。當前版本暫停 iCloud；本 Fork 的未簽名 IPA 請從 [GitHub Release](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6) 取得，安裝前需要自行簽名。驗證範圍見[專案目前狀態](docs/legado-alignment/STATUS.md)。
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
