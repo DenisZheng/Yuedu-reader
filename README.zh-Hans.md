@@ -13,7 +13,7 @@
 <p align="center">
   <a href="README.zh-Hans.md">简体中文</a> ·
   <a href="README.zh-Hant.md">繁體中文</a> ·
-  <a href="README.md">English</a>
+  <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
