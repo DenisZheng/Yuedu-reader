@@ -1,0 +1,170 @@
+name: Folder sync validation and unsigned preview
+run-name: Folder sync preview · ${{ github.sha }}
+
+# Isolated preview gate; the existing Release workflow stays manual.
+'on':
+  push:
+    branches: [feat/icloud-drive-folder-sync]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reader-fork-folder-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/feat/icloud-drive-folder-sync'
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROJECT: Yuedu-Reader.xcodeproj
+      SCHEME: Reader-Fork-Dev
+
+    steps:
+      - name: Checkout selected branch or tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check selected toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          developer = run('xcode-select', '-p')
+          os.environ['DEVELOPER_DIR'] = developer
+          xcode = run('xcodebuild', '-version')
+          swift = run('xcrun', 'swiftc', '--version')
+          sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-version')
+          print(xcode, swift, 'iPhoneOS SDK: ' + sdk, sep='\n')
+          compiler = re.search(r'Swift version (\d+)\.(\d+)', swift)
+          sdk_version = tuple(map(int, sdk.split('.')[:2]))
+          if not compiler or tuple(map(int, compiler.groups())) < (6, 2):
+              raise SystemExit('本地Swift包要求Swift 6.2+；请使用兼容的Xcode，不自动下载/升级工具链。')
+          if sdk_version < (26, 0) or sdk_version == (27, 0):
+              raise SystemExit('需要26.x稳定SDK或27.1+；27.0 SDK缺少当前新API分支的ReservedRegion。')
+          build = re.search(r'Build version ([A-Za-z0-9]+)', xcode)
+          if not build:
+              raise SystemExit('无法识别Xcode build version')
+          with open(os.environ['GITHUB_ENV'], 'a') as file:
+              file.write('DEVELOPER_DIR=' + developer + '\n')
+              for key, directory in [('SOURCE_PACKAGES', 'ReaderForkSourcePackages'), ('ARCHIVE', 'ReaderFork.xcarchive'), ('IPA_OUTPUT', 'ReaderForkIPA')]:
+                  file.write(key + '=' + os.path.join(os.environ['RUNNER_TEMP'], directory) + '\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as file:
+              file.write('build=' + build.group(1) + '\n')
+          PY
+
+      - name: Check workflow and packaging contracts
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p 'test_*ipa*.py'
+          python3 -B -m unittest discover -s scripts/tests -p 'test_fork_configuration.py'
+
+      - name: Cache SwiftPM dependencies only
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.SOURCE_PACKAGES }}
+          key: reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/**/Package.swift', 'Yuedu-Reader.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-
+
+      - name: Resolve locked dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-resolve.log"
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Folder sync and existing regression tests
+        run: |
+          set -euo pipefail
+          export YUEDU_SCHEME="$SCHEME"
+          export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+          bash scripts/xctest.sh -t 2400 -l "$RUNNER_TEMP/folder-sync-tests.log" -- \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -only-testing:'yuedu appTests/FolderSyncTransportTests' \
+            -only-testing:'yuedu appTests/FolderSyncLibraryAdapterTests' \
+            -only-testing:'yuedu appTests/ReadingPositionSyncTests' \
+            -only-testing:'yuedu appTests/AuthAndICloudConfigurationTests' \
+            -only-testing:'yuedu appTests/WebDAVVersionedBackupTests' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM=
+          for suite in 'Independent Files folder transport' 'Folder sync local library' 'Reading position sync' 'Fork 本地身份与 iCloud 配置' 'S7 WebDAV versioned backup'; do
+            grep -F "Suite \"$suite\" passed" "$RUNNER_TEMP/folder-sync-tests.log"
+          done
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Upload simulator receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: folder-sync-test-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/folder-sync-tests.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Check localization
+        run: scripts/check_localizations.rb
+
+      - name: Archive unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE" \
+            -resultBundlePath "$RUNNER_TEMP/ReaderForkArchive.xcresult" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution \
+            -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-archive.log"
+
+      - name: Package IPA and checksum
+        run: python3 -B scripts/package_unsigned_ipa.py --archive "$ARCHIVE" --output "$IPA_OUTPUT"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: legadopro-folder-sync-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.IPA_OUTPUT }}/LegadoPro-unsigned.ipa
+            ${{ env.IPA_OUTPUT }}/LegadoPro-unsigned.ipa.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reader-fork-folder-sync-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/folder-sync-tests.log
+            ${{ runner.temp }}/readerfork-resolve.log
+            ${{ runner.temp }}/readerfork-archive.log
+            ${{ runner.temp }}/ReaderForkArchive.xcresult
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Describe artifact limits
+        run: |
+          printf '%s\n' \
+            '## LegadoPro 未签名 IPA' \
+            '- 这是Release真机架构的未签名产物；安装前需要自行签名。' \
+            '- 不包含Apple证书或provisioning profile，不发布Release或上传TestFlight。' \
+            '- 限定模拟器回归通过后构建；未执行RSS实源或侧载真机验收。' \
+            '- CloudKit 保持停用；資料夾授權與 App Group/分享擴充功能須真機驗收。' \
+            >> "$GITHUB_STEP_SUMMARY"

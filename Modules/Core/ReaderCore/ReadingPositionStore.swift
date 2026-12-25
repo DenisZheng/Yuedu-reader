@@ -17,6 +17,9 @@ extension ReadingPositionStore {
 }
 
 final class JSONFileReadingPositionStore: ReadingPositionStore {
+    // All instances target the same per-book files. Serialize the short write
+    // critical section so a confirmed folder replacement cannot race reader saves.
+    private static let positionWriteLock = NSLock()
     private let baseURL: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -31,10 +34,12 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
 
     func save(_ position: CoreTextReadingPosition, for bookId: String) async {
         // A converted book's text version, from its reader (`ConvertedTextVersions`).
-        let textVersion = ConvertedTextVersions.shared.version(for: bookId)
-        guard let data = try? encoder.encode(StoredPosition(position, textVersion: textVersion)) else { return }
-        let url = fileURL(for: bookId)
-        try? data.write(to: url, options: .atomic)
+        Self.positionWriteLock.withLock {
+            let textVersion = ConvertedTextVersions.shared.version(for: bookId)
+            guard let data = try? encoder.encode(StoredPosition(position, textVersion: textVersion)) else { return }
+            let url = fileURL(for: bookId)
+            try? data.write(to: url, options: .atomic)
+        }
         AppLogger.cache("[ProgressTrace][PositionStore] save bookId=\(bookId) spine=\(position.spineIndex) charOffset=\(position.charOffset)")
     }
 
@@ -132,12 +137,97 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
         }
     }
 
+    /// Strict per-book read: absence is distinguished from failure/corruption.
+    /// Folder snapshots must not infer deletion from syncItems() filtering an error.
+    func folderSyncItem(bookID: UUID) throws -> ReadingPositionSyncItem? {
+        try Self.positionWriteLock.withLock { try readFolderSyncItem(bookID: bookID) }
+    }
+
+    private func readFolderSyncItem(bookID: UUID) throws -> ReadingPositionSyncItem? {
+        let url = fileURL(for: bookID.uuidString)
+        let file: FileHandle
+        do { file = try FileHandle(forReadingFrom: url) }
+        catch let error as NSError where
+            (error.domain == NSCocoaErrorDomain &&
+             (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)) ||
+            (error.domain == NSPOSIXErrorDomain && error.code == Int(POSIXErrorCode.ENOENT.rawValue)) {
+            return nil
+        }
+        defer { try? file.close() }
+        guard let bytes = try file.read(upToCount: 8193), bytes.count <= 8192 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let item = ReadingPositionSyncItem(bookId: bookID.uuidString,
+                                          try JSONDecoder().decode(StoredPosition.self, from: bytes))
+        guard item.spineIndex >= 0, item.charOffset >= 0,
+              item.translationOffset.map({ $0 >= 0 }) ?? true else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return item
+    }
+
+    /// Distinct outcomes for folder restore; unknown or differing content/position
+    /// is never silently reported as identical or overwritten by default.
+    func restoreFolderSyncItem(_ item: ReadingPositionSyncItem, bookID: UUID,
+                               replaceExisting: Bool = false) -> FolderSyncPositionReceipt {
+        Self.positionWriteLock.withLock {
+            restoreFolderSyncItemWhileLocked(item, bookID: bookID, replaceExisting: replaceExisting)
+        }
+    }
+
+    private func restoreFolderSyncItemWhileLocked(_ item: ReadingPositionSyncItem, bookID: UUID,
+                                                  replaceExisting: Bool) -> FolderSyncPositionReceipt {
+        guard item.bookId == bookID.uuidString, item.spineIndex >= 0, item.charOffset >= 0,
+              item.translationOffset.map({ $0 >= 0 }) ?? true else { return .writeFailed }
+        // The admitted local formats are not converted publications.
+        guard item.textVersion == nil, ConvertedTextVersions.shared.version(for: bookID.uuidString) == nil else {
+            return .incompatibleVersion
+        }
+        do {
+            let current = try readFolderSyncItem(bookID: bookID)
+            if let current {
+                guard current.textVersion == item.textVersion else { return .incompatibleVersion }
+                if current == item { return .alreadyMatching }
+                guard replaceExisting else { return .conflict }
+            }
+            let stored = StoredPosition(item.position, countsPictures: item.countsPictures, textVersion: item.textVersion)
+            let data = try JSONEncoder().encode(stored)
+            let url = fileURL(for: bookID.uuidString)
+            if current == nil {
+                // A new reader may create this file before the restore arrives.
+                // Exclusive publication from our private stage preserves that write.
+                let temp = baseURL.appendingPathComponent(".folder-sync-" + UUID().uuidString)
+                try data.write(to: temp, options: .withoutOverwriting)
+                defer { try? FileManager.default.removeItem(at: temp) }
+                do { try FileManager.default.linkItem(at: temp, to: url) }
+                catch {
+                    if let appeared = try readFolderSyncItem(bookID: bookID) {
+                        return appeared == item ? .alreadyMatching : .conflict
+                    }
+                    throw error
+                }
+            } else {
+                // Only the caller's explicit conflict-resolution choice may replace
+                // an existing position, and never across incompatible versions.
+                guard try readFolderSyncItem(bookID: bookID) == current else { return .conflict }
+                try data.write(to: url, options: .atomic)
+            }
+            return try readFolderSyncItem(bookID: bookID) == item ? .applied : .writeFailed
+        } catch {
+            return .writeFailed
+        }
+    }
+
     /// Writes the positions another device saved over this device's, as that device stamped
     /// them, and returns how many it wrote. One already saved here as it is, or one of a text
     /// version other than this device's saved position, is left: each version indexes its own
     /// text, and this device can read only its own.
     @discardableResult
     func applySyncItems(_ items: [ReadingPositionSyncItem]) -> Int {
+        Self.positionWriteLock.withLock { applySyncItemsWhileLocked(items) }
+    }
+
+    private func applySyncItemsWhileLocked(_ items: [ReadingPositionSyncItem]) -> Int {
         var written = 0
         for item in items {
             let url = fileURL(for: item.bookId)
