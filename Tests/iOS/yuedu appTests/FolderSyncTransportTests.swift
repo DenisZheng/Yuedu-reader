@@ -156,4 +156,100 @@ struct FolderSyncTransportTests {
         #expect(reopened.awaitingID == nil)
         #expect(try FolderSyncDisk.inventory(in: root).snapshots == [manifest])
     }
+
+    @Test("A retired grant cannot export, restore, revoke or bind even after A → B → A")
+    @MainActor
+    func staleBindingActions() async throws {
+        let suite = "FolderSyncTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let a = Data("grant-A".utf8), b = Data("grant-B".utf8)
+        let common = FolderSyncManifest(format: 1, id: UUID(), created: Date(), books: [])
+        var reads: [Data] = []
+        let session = FolderSyncSession(defaults: defaults, inventoryReader: { bookmark in
+            reads.append(bookmark)
+            // Make the same snapshot visible in both folders; snapshot equality alone
+            // must not admit a stale restore. Pending prevents a positive-control write.
+            return FolderSyncInventory(snapshots: [common], pendingCount: 1, draftCount: 0, hasNewerFormat: false)
+        })
+        let root = try directory()
+        defer { FolderSyncDisk.removeStaging(root) }
+        let store = BookStore(metadataFileURL: root.appendingPathComponent("shelf.json"))
+        let id = UUID()
+        await session.bind(bookmark: a, label: "A", expectedGeneration: session.bindingGeneration)
+        let aTicket = session.bindingGeneration
+        await session.bind(bookmark: b, label: "B", expectedGeneration: aTicket)
+        let bTicket = session.bindingGeneration
+        let initialReads = reads
+        await session.export(bookIDs: [id], store: store, expectedGeneration: aTicket)
+        await session.restore(snapshot: common, store: store, expectedGeneration: aTicket)
+        session.forget(expectedGeneration: aTicket)
+        await session.bind(bookmark: a, label: "A", expectedGeneration: aTicket)
+        #expect(session.folderLabel == "B")
+        #expect(session.status == .pending)
+        #expect(reads == initialReads)
+        #expect(store.recordIDs.isEmpty)
+        // Current grant reaches the inventory guard; no source staging occurs.
+        await session.export(bookIDs: [id], store: store, expectedGeneration: bTicket)
+        #expect(reads == initialReads + [b])
+        await session.bind(bookmark: a, label: "A", expectedGeneration: bTicket)
+        let returnedReads = reads
+        #expect(session.bindingGeneration != aTicket)
+        await session.export(bookIDs: [id], store: store, expectedGeneration: aTicket)
+        await session.restore(snapshot: common, store: store, expectedGeneration: aTicket)
+        #expect(reads == returnedReads)
+        #expect(session.status == .pending)
+        #expect(store.recordIDs.isEmpty)
+        session.forget(expectedGeneration: session.bindingGeneration)
+        #expect(!session.isBound)
+    }
+
+    @Test("Opaque bookmark replacement and revocation preserve an unlisted publication across relaunch")
+    @MainActor
+    func reauthorizationKeepsReceipt() async throws {
+        let suite = "FolderSyncTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = UUID()
+        defaults.set(Data("old grant".utf8), forKey: "legado.folderSync.v1.bookmark")
+        defaults.set(id.uuidString, forKey: "legado.folderSync.v1.awaitingPublication")
+        var visible = false
+        let inventoryReader: @MainActor (Data) async throws -> FolderSyncInventory = { _ in
+            let manifest = FolderSyncManifest(format: 1, id: id, created: Date(), books: [])
+            return FolderSyncInventory(snapshots: visible ? [manifest] : [], pendingCount: 0, draftCount: 0, hasNewerFormat: false)
+        }
+        let session = FolderSyncSession(defaults: defaults, inventoryReader: inventoryReader)
+        let oldTicket = session.bindingGeneration
+        await session.bind(bookmark: Data("renewed grant".utf8), label: "A", expectedGeneration: oldTicket)
+        #expect(session.pendingPublishedID == id)
+        #expect(session.status == .publishedRefreshFailed)
+        session.abandonPublication(id: id, expectedGeneration: oldTicket)
+        #expect(session.pendingPublishedID == id)
+        session.forget(expectedGeneration: session.bindingGeneration)
+        #expect(!session.isBound)
+        let reopened = FolderSyncSession(defaults: defaults, inventoryReader: inventoryReader)
+        #expect(reopened.pendingPublishedID == id)
+        await reopened.bind(bookmark: Data("another grant".utf8), label: "A", expectedGeneration: reopened.bindingGeneration)
+        #expect(reopened.pendingPublishedID == id)
+        visible = true
+        await reopened.refresh()
+        #expect(reopened.pendingPublishedID == nil)
+        #expect(reopened.status == .published)
+
+        // Explicit abandonment is separate from rebind or revoke, scoped to the
+        // exact ID and current generation; it never reports successful publication.
+        defaults.set(id.uuidString, forKey: "legado.folderSync.v1.awaitingPublication")
+        visible = false
+        let fallback = FolderSyncSession(defaults: defaults, inventoryReader: inventoryReader)
+        await fallback.bind(bookmark: Data("new folder".utf8), label: "Different", expectedGeneration: fallback.bindingGeneration)
+        let generation = fallback.bindingGeneration
+        fallback.abandonPublication(id: UUID(), expectedGeneration: generation)
+        #expect(fallback.pendingPublishedID == id)
+        fallback.abandonPublication(id: id, expectedGeneration: generation)
+        #expect(fallback.pendingPublishedID == nil)
+        #expect(fallback.status == .idle)
+        #expect(fallback.bindingGeneration != generation)
+        #expect(FolderSyncSession(defaults: defaults, inventoryReader: inventoryReader).pendingPublishedID == nil)
+    }
+
 }

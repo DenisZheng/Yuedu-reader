@@ -30,8 +30,14 @@ struct FolderSyncRestoreSummary: Identifiable, Sendable {
 final class FolderSyncSession {
     static let shared = FolderSyncSession()
     private static let bookmarkKey = "legado.folderSync.v1.bookmark"
+    private static let folderLabelKey = "legado.folderSync.v1.folderLabel"
     private static let publicationKey = "legado.folderSync.v1.awaitingPublication"
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let inventoryReader: (@MainActor (Data) async throws -> FolderSyncInventory)?
     private var bookmark: Data?
+    private(set) var folderLabel: String?
+    // A grant change retires all previously prepared actions, even A → B → A.
+    private(set) var bindingGeneration = UUID()
     private var publicationReceipt: FolderSyncPublicationReceipt
     var pendingPublishedID: UUID? { publicationReceipt.awaitingID }
     private(set) var isBusy = false
@@ -43,48 +49,63 @@ final class FolderSyncSession {
     private(set) var lastRestore: [FolderSyncRestoreSummary] = []
     var isBound: Bool { bookmark != nil }
 
-    init() {
-        let savedBookmark = UserDefaults.standard.data(forKey: Self.bookmarkKey)
+    init(defaults: UserDefaults = .standard,
+         inventoryReader: (@MainActor (Data) async throws -> FolderSyncInventory)? = nil) {
+        self.defaults = defaults
+        self.inventoryReader = inventoryReader
+        let savedBookmark = defaults.data(forKey: Self.bookmarkKey)
         bookmark = savedBookmark
-        let savedID = UserDefaults.standard.string(forKey: Self.publicationKey).flatMap { UUID(uuidString: $0) }
-        publicationReceipt = FolderSyncPublicationReceipt(awaitingID: savedBookmark == nil ? nil : savedID)
+        folderLabel = savedBookmark == nil ? nil : defaults.string(forKey: Self.folderLabelKey)
+        let savedID = defaults.string(forKey: Self.publicationKey).flatMap { UUID(uuidString: $0) }
+        publicationReceipt = FolderSyncPublicationReceipt(awaitingID: savedID)
     }
 
     static func bookmark(for url: URL) throws -> Data { try FolderSyncDisk.bookmark(for: url) }
 
-    func bind(bookmark candidate: Data) async {
-        guard !isBusy else { return }
+    func bind(bookmark candidate: Data, label: String, expectedGeneration: UUID) async {
+        guard !isBusy, expectedGeneration == bindingGeneration else { return }
         // The picker has already created the capability. Persist even if the provider
         // is still hydrating content, and never show the previous folder's inventory.
         isBusy = true
         defer { isBusy = false }
-        let sameBookmark = bookmark == candidate
+        bindingGeneration = UUID()
         bookmark = candidate
-        UserDefaults.standard.set(candidate, forKey: Self.bookmarkKey)
+        folderLabel = label
+        defaults.set(candidate, forKey: Self.bookmarkKey)
+        defaults.set(label, forKey: Self.folderLabelKey)
         snapshots = []
         pendingCount = 0
         draftCount = 0
-        if !sameBookmark {
-            publicationReceipt = FolderSyncPublicationReceipt()
-            persistPublicationReceipt()
-        }
+        // Bookmark byte equality cannot identify a folder across reauthorization.
+        // Keep an outstanding receipt until its ID is seen or explicitly abandoned.
         hasNewerFormat = false
         lastRestore = []
         do { apply(try await readInventory(candidate)) }
         catch { fail(error) }
     }
 
-    func forget() {
-        guard !isBusy else { return }
+    func forget(expectedGeneration: UUID) {
+        guard !isBusy, expectedGeneration == bindingGeneration else { return }
+        bindingGeneration = UUID()
         bookmark = nil
-        UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
+        folderLabel = nil
+        defaults.removeObject(forKey: Self.bookmarkKey)
+        defaults.removeObject(forKey: Self.folderLabelKey)
         snapshots = []
         pendingCount = 0
         draftCount = 0
-        publicationReceipt = FolderSyncPublicationReceipt()
-        persistPublicationReceipt()
         hasNewerFormat = false
         lastRestore = []
+        status = .idle
+    }
+
+    /// Explicitly stop waiting for one specific receipt. This does not delete files
+    /// or claim the previous publication failed. Require a new inventory before writing.
+    func abandonPublication(id: UUID, expectedGeneration: UUID) {
+        guard !isBusy, isBound, expectedGeneration == bindingGeneration, pendingPublishedID == id else { return }
+        publicationReceipt = FolderSyncPublicationReceipt()
+        persistPublicationReceipt()
+        bindingGeneration = UUID()
         status = .idle
     }
 
@@ -96,8 +117,9 @@ final class FolderSyncSession {
         catch { fail(error) }
     }
 
-    func export(bookIDs: [UUID], store: BookStore) async {
-        guard !isBusy, let bookmark, pendingPublishedID == nil, !bookIDs.isEmpty,
+    func export(bookIDs: [UUID], store: BookStore, expectedGeneration: UUID) async {
+        guard !isBusy, expectedGeneration == bindingGeneration, let bookmark,
+              pendingPublishedID == nil, !bookIDs.isEmpty,
               bookIDs.count <= FolderSyncDisk.maxBooks, Set(bookIDs).count == bookIDs.count else { return }
         isBusy = true
         defer { isBusy = false }
@@ -143,8 +165,9 @@ final class FolderSyncSession {
         if let staging { await Task.detached { FolderSyncDisk.removeStaging(staging) }.value }
     }
 
-    func restore(snapshot: FolderSyncManifest, store: BookStore, replacePosition: Bool = false) async {
-        guard !isBusy, let bookmark, snapshots.contains(snapshot) else { return }
+    func restore(snapshot: FolderSyncManifest, store: BookStore, replacePosition: Bool = false,
+                 expectedGeneration: UUID) async {
+        guard !isBusy, expectedGeneration == bindingGeneration, let bookmark, snapshots.contains(snapshot) else { return }
         isBusy = true
         lastRestore = []
         defer { isBusy = false }
@@ -173,7 +196,8 @@ final class FolderSyncSession {
     }
 
     private func readInventory(_ bookmark: Data) async throws -> FolderSyncInventory {
-        try await Task.detached {
+        if let inventoryReader { return try await inventoryReader(bookmark) }
+        return try await Task.detached {
             try FolderSyncDisk.withFolder(bookmark: bookmark, writing: false) { try FolderSyncDisk.inventory(in: $0) }
         }.value
     }
@@ -193,8 +217,8 @@ final class FolderSyncSession {
     }
 
     private func persistPublicationReceipt() {
-        if let id = pendingPublishedID { UserDefaults.standard.set(id.uuidString, forKey: Self.publicationKey) }
-        else { UserDefaults.standard.removeObject(forKey: Self.publicationKey) }
+        if let id = pendingPublishedID { defaults.set(id.uuidString, forKey: Self.publicationKey) }
+        else { defaults.removeObject(forKey: Self.publicationKey) }
     }
 
     private func fail(_ error: Error) {

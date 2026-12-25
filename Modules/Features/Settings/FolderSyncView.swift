@@ -9,12 +9,27 @@ struct FolderSyncView: View {
     @State private var session = FolderSyncSession.shared
     @State private var candidates: [Candidate] = []
     @State private var selectedBookIDs: Set<UUID> = []
+    @State private var selectionGeneration: UUID?
+    @State private var pickerGeneration: UUID?
     @State private var showingPicker = false
     @State private var showingPickerError = false
     @State private var showingForgetConfirmation = false
-    @State private var snapshotToRestore: FolderSyncManifest?
+    @State private var forgetGeneration: UUID?
+    @State private var snapshotToRestore: RestoreIntent?
     @State private var showingRestoreConfirmation = false
+    @State private var publicationToAbandon: PublicationIntent?
+    @State private var showingAbandonConfirmation = false
     @State private var actionInFlight = false
+
+    private struct RestoreIntent {
+        let snapshot: FolderSyncManifest
+        let generation: UUID
+    }
+
+    private struct PublicationIntent {
+        let id: UUID
+        let generation: UUID
+    }
 
     private struct Candidate: Identifiable {
         let id: UUID
@@ -64,15 +79,29 @@ struct FolderSyncView: View {
                 await session.refresh()
             }
         }
+        .onChange(of: session.bindingGeneration) { _, _ in
+            selectedBookIDs.removeAll()
+            selectionGeneration = nil
+            pickerGeneration = nil
+            forgetGeneration = nil
+            showingForgetConfirmation = false
+            snapshotToRestore = nil
+            showingRestoreConfirmation = false
+            publicationToAbandon = nil
+            showingAbandonConfirmation = false
+        }
         // A folder picker is intentionally separate from DocumentCopyPicker:
         // selecting an in-place external directory grants a security-scoped URL.
         .fileImporter(isPresented: $showingPicker, allowedContentTypes: [.folder]) { result in
+            guard let generation = pickerGeneration, generation == session.bindingGeneration else { return }
+            pickerGeneration = nil
             switch result {
             case .success(let url):
                 do {
                     // Persist the grant while still inside the picker callback.
                     let bookmark = try FolderSyncSession.bookmark(for: url)
-                    perform { await session.bind(bookmark: bookmark) }
+                    let label = url.lastPathComponent
+                    perform { await session.bind(bookmark: bookmark, label: label, expectedGeneration: generation) }
                 } catch {
                     showingPickerError = true
                 }
@@ -91,24 +120,38 @@ struct FolderSyncView: View {
         .confirmationDialog(
             localized("取消此裝置的資料夾授權？"),
             isPresented: $showingForgetConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(localized("取消授權"), role: .destructive) { session.forget() }
+            titleVisibility: .visible,
+            presenting: forgetGeneration
+        ) { generation in
+            Button(localized("取消授權"), role: .destructive) { session.forget(expectedGeneration: generation) }
             Button(localized("取消"), role: .cancel) {}
-        } message: {
+        } message: { _ in
             Text(localized("僅移除此裝置的授權記錄，不刪除任何本機或雲端檔案。"))
+        }
+        .confirmationDialog(
+            localized("停止等待這筆快照？"),
+            isPresented: $showingAbandonConfirmation,
+            titleVisibility: .visible,
+            presenting: publicationToAbandon
+        ) { intent in
+            Button(localized("停止等待快照"), role: .destructive) {
+                session.abandonPublication(id: intent.id, expectedGeneration: intent.generation)
+            }
+            Button(localized("取消"), role: .cancel) { publicationToAbandon = nil }
+        } message: { _ in
+            Text(localized("僅在確認已改選新的專用資料夾時停止等待；原快照仍可能存在，若重新在同一資料夾匯出可能產生重複快照。"))
         }
         .confirmationDialog(
             localized("還原所選快照？"),
             isPresented: $showingRestoreConfirmation,
             titleVisibility: .visible,
             presenting: snapshotToRestore
-        ) { snapshot in
+        ) { intent in
             Button(localized("還原並保留本機進度")) {
-                restore(snapshot, replacePosition: false)
+                restore(intent, replacePosition: false)
             }
             Button(localized("以快照進度取代本機進度"), role: .destructive) {
-                restore(snapshot, replacePosition: true)
+                restore(intent, replacePosition: true)
             }
             Button(localized("取消"), role: .cancel) { snapshotToRestore = nil }
         } message: { _ in
@@ -117,13 +160,16 @@ struct FolderSyncView: View {
     }
 
     private var authorizationSection: some View {
-        Section {
+        let generation = session.bindingGeneration
+        return Section {
             SettingsValueLabel(
                 title: localized("資料夾授權"),
                 systemImage: "folder",
-                value: session.isBound ? localized("已設定") : localized("未設定")
+                value: session.isBound ? (session.folderLabel ?? localized("已設定")) : localized("未設定")
             )
             Button {
+                guard generation == session.bindingGeneration else { return }
+                pickerGeneration = generation
                 showingPicker = true
             } label: {
                 SettingsRowLabel(
@@ -135,6 +181,8 @@ struct FolderSyncView: View {
             .accessibilityIdentifier("folderSync.chooseFolder")
             if session.isBound {
                 Button(role: .destructive) {
+                    guard generation == session.bindingGeneration else { return }
+                    forgetGeneration = generation
                     showingForgetConfirmation = true
                 } label: {
                     SettingsRowLabel(
@@ -156,7 +204,8 @@ struct FolderSyncView: View {
     }
 
     private var statusSection: some View {
-        Section {
+        let generation = session.bindingGeneration
+        return Section {
             if isBusy {
                 ProgressView(localized("正在處理檔案"))
             } else {
@@ -179,6 +228,15 @@ struct FolderSyncView: View {
                     .font(DSFont.caption)
                     .foregroundStyle(DSColor.textSecondary)
                     .textSelection(.enabled)
+                Button(role: .destructive) {
+                    guard generation == session.bindingGeneration else { return }
+                    publicationToAbandon = PublicationIntent(id: id, generation: generation)
+                    showingAbandonConfirmation = true
+                } label: {
+                    SettingsRowLabel(localized("停止等待快照"), systemImage: "exclamationmark.circle", role: .destructive)
+                }
+                .disabled(!session.isBound)
+                .accessibilityIdentifier("folderSync.abandonPublication")
             }
             if session.pendingCount > 0 || session.pendingPublishedID != nil {
                 Text(localized("若長時間無法整理，請選擇新的專用資料夾，原資料夾不會被刪除。"))
@@ -201,7 +259,8 @@ struct FolderSyncView: View {
     }
 
     private var exportSection: some View {
-        Section {
+        let generation = session.bindingGeneration
+        return Section {
             if candidates.isEmpty {
                 ContentUnavailableView {
                     UnavailableLabel(localized("沒有可匯出的本機書籍"), systemImage: "books.vertical")
@@ -212,6 +271,8 @@ struct FolderSyncView: View {
                         .foregroundStyle(DSColor.textSecondary)
                     Spacer()
                     Button {
+                        guard session.isBound, generation == session.bindingGeneration else { return }
+                        prepareSelection(for: generation)
                         if selectedBookIDs.isEmpty {
                             selectedBookIDs = Set(candidates.prefix(FolderSyncDisk.maxBooks).map(\.id))
                         } else {
@@ -221,11 +282,14 @@ struct FolderSyncView: View {
                         Text(bulkSelectionTitle)
                     }
                     .buttonStyle(.borderless)
+                    .disabled(!session.isBound)
                 }
                 ForEach(candidates) { candidate in
                     Toggle(isOn: Binding(
-                        get: { selectedBookIDs.contains(candidate.id) },
+                        get: { selectionGeneration == generation && selectedBookIDs.contains(candidate.id) },
                         set: { selected in
+                            guard session.isBound, generation == session.bindingGeneration else { return }
+                            prepareSelection(for: generation)
                             if selected {
                                 selectedBookIDs.insert(candidate.id)
                             } else {
@@ -246,8 +310,9 @@ struct FolderSyncView: View {
                     .disabled(!session.isBound || (selectedBookIDs.count >= FolderSyncDisk.maxBooks && !selectedBookIDs.contains(candidate.id)))
                 }
                 Button {
+                    guard selectionGeneration == generation, generation == session.bindingGeneration else { return }
                     let ids = candidates.map(\.id).filter { selectedBookIDs.contains($0) }
-                    perform { await session.export(bookIDs: ids, store: store) }
+                    perform { await session.export(bookIDs: ids, store: store, expectedGeneration: generation) }
                 } label: {
                     SettingsRowLabel(
                         localized("匯出書籍快照"),
@@ -255,7 +320,7 @@ struct FolderSyncView: View {
                         role: .action
                     )
                 }
-                .disabled(!canUseSnapshots || selectedBookIDs.isEmpty)
+                .disabled(!canUseSnapshots || selectionGeneration != generation || selectedBookIDs.isEmpty)
                 .accessibilityIdentifier("folderSync.export")
             }
         } header: {
@@ -279,7 +344,8 @@ struct FolderSyncView: View {
     }
 
     private var snapshotsSection: some View {
-        Section {
+        let generation = session.bindingGeneration
+        return Section {
             if session.snapshots.isEmpty {
                 ContentUnavailableView {
                     UnavailableLabel(
@@ -292,7 +358,8 @@ struct FolderSyncView: View {
             } else {
                 ForEach(session.snapshots) { snapshot in
                     Button {
-                        snapshotToRestore = snapshot
+                        guard generation == session.bindingGeneration else { return }
+                        snapshotToRestore = RestoreIntent(snapshot: snapshot, generation: generation)
                         showingRestoreConfirmation = true
                     } label: {
                         HStack {
@@ -383,11 +450,19 @@ struct FolderSyncView: View {
         }
     }
 
-    private func restore(_ snapshot: FolderSyncManifest, replacePosition: Bool) {
+    private func restore(_ intent: RestoreIntent, replacePosition: Bool) {
         snapshotToRestore = nil
         perform {
-            await session.restore(snapshot: snapshot, store: store, replacePosition: replacePosition)
+            await session.restore(snapshot: intent.snapshot, store: store, replacePosition: replacePosition,
+                                  expectedGeneration: intent.generation)
             reloadBooks()
+        }
+    }
+
+    private func prepareSelection(for generation: UUID) {
+        if selectionGeneration != generation {
+            selectedBookIDs.removeAll()
+            selectionGeneration = generation
         }
     }
 
