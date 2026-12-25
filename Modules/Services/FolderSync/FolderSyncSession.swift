@@ -2,7 +2,21 @@ import Foundation
 import Observation
 
 enum FolderSyncStatus: Equatable {
-    case idle, ready, published, restored, permissionRequired, newerFormat, pending, failed
+    case idle, ready, published, publishedRefreshFailed, restored, permissionRequired, newerFormat, pending, failed
+}
+
+/// Persist an acknowledged local publication until a refreshed provider listing sees it.
+/// A failed refresh cannot turn successful publication into permission to publish again.
+struct FolderSyncPublicationReceipt: Sendable {
+    private(set) var awaitingID: UUID?
+
+    init(awaitingID: UUID? = nil) { self.awaitingID = awaitingID }
+    mutating func record(_ id: UUID) { awaitingID = id }
+    mutating func observe(_ inventory: FolderSyncInventory) {
+        if let id = awaitingID, inventory.snapshots.contains(where: { $0.id == id }) {
+            awaitingID = nil
+        }
+    }
 }
 
 struct FolderSyncRestoreSummary: Identifiable, Sendable {
@@ -16,16 +30,25 @@ struct FolderSyncRestoreSummary: Identifiable, Sendable {
 final class FolderSyncSession {
     static let shared = FolderSyncSession()
     private static let bookmarkKey = "legado.folderSync.v1.bookmark"
+    private static let publicationKey = "legado.folderSync.v1.awaitingPublication"
     private var bookmark: Data?
+    private var publicationReceipt: FolderSyncPublicationReceipt
+    var pendingPublishedID: UUID? { publicationReceipt.awaitingID }
     private(set) var isBusy = false
     private(set) var snapshots: [FolderSyncManifest] = []
     private(set) var pendingCount = 0
+    private(set) var draftCount = 0
     private(set) var hasNewerFormat = false
     private(set) var status: FolderSyncStatus = .idle
     private(set) var lastRestore: [FolderSyncRestoreSummary] = []
     var isBound: Bool { bookmark != nil }
 
-    init() { bookmark = UserDefaults.standard.data(forKey: Self.bookmarkKey) }
+    init() {
+        let savedBookmark = UserDefaults.standard.data(forKey: Self.bookmarkKey)
+        bookmark = savedBookmark
+        let savedID = UserDefaults.standard.string(forKey: Self.publicationKey).flatMap { UUID(uuidString: $0) }
+        publicationReceipt = FolderSyncPublicationReceipt(awaitingID: savedBookmark == nil ? nil : savedID)
+    }
 
     static func bookmark(for url: URL) throws -> Data { try FolderSyncDisk.bookmark(for: url) }
 
@@ -35,10 +58,16 @@ final class FolderSyncSession {
         // is still hydrating content, and never show the previous folder's inventory.
         isBusy = true
         defer { isBusy = false }
+        let sameBookmark = bookmark == candidate
         bookmark = candidate
         UserDefaults.standard.set(candidate, forKey: Self.bookmarkKey)
         snapshots = []
         pendingCount = 0
+        draftCount = 0
+        if !sameBookmark {
+            publicationReceipt = FolderSyncPublicationReceipt()
+            persistPublicationReceipt()
+        }
         hasNewerFormat = false
         lastRestore = []
         do { apply(try await readInventory(candidate)) }
@@ -51,6 +80,9 @@ final class FolderSyncSession {
         UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
         snapshots = []
         pendingCount = 0
+        draftCount = 0
+        publicationReceipt = FolderSyncPublicationReceipt()
+        persistPublicationReceipt()
         hasNewerFormat = false
         lastRestore = []
         status = .idle
@@ -65,7 +97,7 @@ final class FolderSyncSession {
     }
 
     func export(bookIDs: [UUID], store: BookStore) async {
-        guard !isBusy, let bookmark, !bookIDs.isEmpty,
+        guard !isBusy, let bookmark, pendingPublishedID == nil, !bookIDs.isEmpty,
               bookIDs.count <= FolderSyncDisk.maxBooks, Set(bookIDs).count == bookIDs.count else { return }
         isBusy = true
         defer { isBusy = false }
@@ -88,11 +120,25 @@ final class FolderSyncSession {
                 items.append(item)
             }
             let prepared = items
-            _ = try await Task.detached {
-                try FolderSyncDisk.withFolder(bookmark: bookmark, writing: true) { try FolderSyncDisk.publish(prepared, in: $0) }
+            let published = try await Task.detached {
+                var localReceipt: FolderSyncManifest?
+                do {
+                    return try FolderSyncDisk.withFolder(bookmark: bookmark, writing: true) { root in
+                        let manifest = try FolderSyncDisk.publish(prepared, in: root)
+                        localReceipt = manifest
+                        return manifest
+                    }
+                } catch {
+                    // Coordination may report an error after the accessor returned.
+                    // Keep the observed local ID; a later read must establish visibility.
+                    if let localReceipt { return localReceipt }
+                    throw error
+                }
             }.value
-            apply(try await readInventory(bookmark))
-            if status == .ready { status = .published }
+            publicationReceipt.record(published.id)
+            persistPublicationReceipt()
+            do { apply(try await readInventory(bookmark)) }
+            catch { status = .publishedRefreshFailed }
         } catch { fail(error) }
         if let staging { await Task.detached { FolderSyncDisk.removeStaging(staging) }.value }
     }
@@ -135,11 +181,27 @@ final class FolderSyncSession {
     private func apply(_ inventory: FolderSyncInventory) {
         snapshots = inventory.snapshots
         pendingCount = inventory.pendingCount
+        draftCount = inventory.draftCount
         hasNewerFormat = inventory.hasNewerFormat
-        status = inventory.hasNewerFormat ? .newerFormat : (pendingCount > 0 ? .pending : .ready)
+        let hadReceipt = pendingPublishedID != nil
+        publicationReceipt.observe(inventory)
+        persistPublicationReceipt()
+        if hasNewerFormat { status = .newerFormat }
+        else if pendingPublishedID != nil { status = .publishedRefreshFailed }
+        else if pendingCount > 0 { status = .pending }
+        else { status = hadReceipt ? .published : .ready }
+    }
+
+    private func persistPublicationReceipt() {
+        if let id = pendingPublishedID { UserDefaults.standard.set(id.uuidString, forKey: Self.publicationKey) }
+        else { UserDefaults.standard.removeObject(forKey: Self.publicationKey) }
     }
 
     private func fail(_ error: Error) {
+        if pendingPublishedID != nil {
+            status = .publishedRefreshFailed
+            return
+        }
         // No file names, bookmark contents, title or raw provider errors in logs.
         switch error {
         case FolderSyncFailure.permissionRequired: status = .permissionRequired

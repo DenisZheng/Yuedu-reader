@@ -26,7 +26,7 @@ struct FolderSyncView: View {
 
     /// Newer/incomplete/unavailable folders are never valid new-write targets.
     private var canUseSnapshots: Bool {
-        guard session.isBound, !isBusy, session.pendingCount == 0, !session.hasNewerFormat else { return false }
+        guard session.isBound, !isBusy, session.pendingCount == 0, session.pendingPublishedID == nil, !session.hasNewerFormat else { return false }
         switch session.status {
         case .ready, .published, .restored: return true
         default: return false
@@ -36,7 +36,7 @@ struct FolderSyncView: View {
     private var canRestoreSnapshot: Bool {
         guard session.isBound, !isBusy else { return false }
         switch session.status {
-        case .ready, .published, .restored, .newerFormat, .pending: return true
+        case .ready, .published, .publishedRefreshFailed, .restored, .newerFormat, .pending: return true
         default: return false
         }
     }
@@ -167,6 +167,23 @@ struct FolderSyncView: View {
                     localized("待完成的快照"),
                     value: String(session.pendingCount)
                 )
+            }
+            if session.draftCount > 0 {
+                ThemedLabeledContent(
+                    localized("未提交的快照草稿（不影響新匯出）"),
+                    value: String(session.draftCount)
+                )
+            }
+            if let id = session.pendingPublishedID {
+                Text(id.uuidString)
+                    .font(DSFont.caption)
+                    .foregroundStyle(DSColor.textSecondary)
+                    .textSelection(.enabled)
+            }
+            if session.pendingCount > 0 || session.pendingPublishedID != nil {
+                Text(localized("若長時間無法整理，請選擇新的專用資料夾，原資料夾不會被刪除。"))
+                    .font(DSFont.caption)
+                    .foregroundStyle(DSColor.textSecondary)
             }
             Button {
                 perform { await session.refresh() }
@@ -338,6 +355,7 @@ struct FolderSyncView: View {
         case .idle: return localized("尚未讀取資料夾")
         case .ready: return localized("資料夾可用")
         case .published: return localized("快照已寫入資料夾，尚未確認跨裝置傳輸")
+        case .publishedRefreshFailed: return localized("快照已在本機建立，但尚未確認清單，請先重新整理，勿重複匯出。")
         case .restored: return localized("還原處理結束，請查看逐本結果")
         case .permissionRequired: return localized("無法取得資料夾權限")
         case .newerFormat: return localized("此資料夾由較新版本寫入")

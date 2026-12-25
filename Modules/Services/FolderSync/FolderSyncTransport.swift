@@ -18,6 +18,7 @@ enum FolderSyncFailure: Error {
 struct FolderSyncInventory: Sendable {
     let snapshots: [FolderSyncManifest]
     let pendingCount: Int
+    let draftCount: Int
     let hasNewerFormat: Bool
 }
 
@@ -29,6 +30,7 @@ enum FolderSyncDisk {
     static let maxBookBytes = 512 * 1024 * 1024
     static let maxSnapshotBytes = 2 * 1024 * 1024 * 1024
     static let maxSnapshots = 1024
+    static let draftPrefix = "draft-"
     private static let marker = "format.json"
     private static let manifestName = "manifest.json"
     private static let version = 1
@@ -168,17 +170,29 @@ enum FolderSyncDisk {
         let roots = try children(root)
         let newer = roots.contains { $0.lastPathComponent.hasPrefix(prefix) && $0.lastPathComponent != namespace }
         guard let directory = roots.first(where: { $0.lastPathComponent == namespace }) else {
-            return FolderSyncInventory(snapshots: [], pendingCount: 0, hasNewerFormat: newer)
+            return FolderSyncInventory(snapshots: [], pendingCount: 0, draftCount: 0, hasNewerFormat: newer)
         }
         let entries = try children(directory).filter { $0.lastPathComponent != ".DS_Store" }
         guard entries.count <= maxSnapshots + 1 else { throw FolderSyncFailure.limit }
         guard let header = entries.first(where: { $0.lastPathComponent == marker }) else { throw FolderSyncFailure.pending }
         do { try checkedEnvelope(readBounded(header, limit: maxManifestBytes)) }
-        catch FolderSyncFailure.newerFormat { return FolderSyncInventory(snapshots: [], pendingCount: 0, hasNewerFormat: true) }
+        catch FolderSyncFailure.newerFormat { return FolderSyncInventory(snapshots: [], pendingCount: 0, draftCount: 0, hasNewerFormat: true) }
         var manifests = [FolderSyncManifest]()
         var pending = 0
+        var drafts = 0
         var hasNewer = newer
         for entry in entries where entry.lastPathComponent != marker {
+            let name = entry.lastPathComponent
+            if name.hasPrefix(draftPrefix) {
+                let raw = String(name.dropFirst(draftPrefix.count))
+                if let id = UUID(uuidString: raw), id.uuidString == raw {
+                    // Drafts are never restore candidates, even if their manifest arrived.
+                    // They may belong to another actively writing device; leave them intact.
+                    do { try requireDirectory(entry); drafts += 1 }
+                    catch { pending += 1 }
+                    continue
+                }
+            }
             guard let id = UUID(uuidString: entry.lastPathComponent), id.uuidString == entry.lastPathComponent else {
                 pending += 1
                 continue
@@ -189,7 +203,7 @@ enum FolderSyncDisk {
             } catch FolderSyncFailure.newerFormat { hasNewer = true }
             catch { pending += 1 }
         }
-        return FolderSyncInventory(snapshots: manifests.sorted { ($0.created, $0.id.uuidString) > ($1.created, $1.id.uuidString) }, pendingCount: pending, hasNewerFormat: hasNewer)
+        return FolderSyncInventory(snapshots: manifests.sorted { ($0.created, $0.id.uuidString) > ($1.created, $1.id.uuidString) }, pendingCount: pending, draftCount: drafts, hasNewerFormat: hasNewer)
     }
 
     /// Copies only the verified staging assets to a unique new directory; never replaces a snapshot.
@@ -197,7 +211,7 @@ enum FolderSyncDisk {
         let inventory = try inventory(in: root)
         guard !inventory.hasNewerFormat else { throw FolderSyncFailure.newerFormat }
         guard inventory.pendingCount == 0 else { throw FolderSyncFailure.pending }
-        guard inventory.snapshots.count < maxSnapshots else { throw FolderSyncFailure.limit }
+        guard inventory.snapshots.count + inventory.draftCount < maxSnapshots else { throw FolderSyncFailure.limit }
         let manifest = FolderSyncManifest(format: version, id: UUID(), created: Date(), books: prepared.map(\.book))
         try validate(manifest)
         let bytes = try JSONEncoder().encode(manifest)
@@ -205,18 +219,25 @@ enum FolderSyncDisk {
         let dir = root.appendingPathComponent(namespace, isDirectory: true)
         let roots = try children(root)
         if !roots.contains(where: { $0.lastPathComponent == namespace }) {
-            try createExclusiveDirectory(dir)
-            try JSONEncoder().encode(Envelope(format: version)).write(to: dir.appendingPathComponent(marker), options: .atomic)
+            // A failed first header write must not strand the actual namespace.
+            let initializing = root.appendingPathComponent(".LegadoPro-FolderSync-init-\(UUID().uuidString)", isDirectory: true)
+            try createExclusiveDirectory(initializing)
+            try JSONEncoder().encode(Envelope(format: version)).write(to: initializing.appendingPathComponent(marker), options: .atomic)
+            // Non-replacing move; a concurrent initializer wins rather than being overwritten.
+            try FileManager.default.moveItem(at: initializing, to: dir)
         }
         try requireDirectory(dir)
         let target = dir.appendingPathComponent(manifest.id.uuidString, isDirectory: true)
-        try createExclusiveDirectory(target)
+        let draft = dir.appendingPathComponent(draftPrefix + manifest.id.uuidString, isDirectory: true)
+        try createExclusiveDirectory(draft)
         for item in prepared {
             try requireRegularFile(item.stagedURL)
-            try copyVerified(item.book, from: item.stagedURL, to: target.appendingPathComponent(assetName(item.book)))
+            try copyVerified(item.book, from: item.stagedURL, to: draft.appendingPathComponent(assetName(item.book)))
         }
-        // Publish last; missing payloads on another device are still pending, even with a manifest.
-        try bytes.write(to: target.appendingPathComponent(manifestName), options: .atomic)
+        try bytes.write(to: draft.appendingPathComponent(manifestName), options: .atomic)
+        // Publish a unique final directory only after all local writes. This is not
+        // a cross-device atomicity promise: receivers still verify every asset.
+        try FileManager.default.moveItem(at: draft, to: target)
         return manifest
     }
 

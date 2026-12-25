@@ -4944,3 +4944,6 @@
 "進度：衝突，保留本機" = "Progress: Conflict, Local Position Kept";
 "進度：版本不相容，未還原" = "Progress: Incompatible Version, Not Restored";
 "進度：儲存失敗，未確認還原" = "Progress: Save Failed, Restore Unconfirmed";
+"未提交的快照草稿（不影響新匯出）" = "Uncommitted drafts (new exports allowed)";
+"若長時間無法整理，請選擇新的專用資料夾，原資料夾不會被刪除。" = "If refresh remains blocked, choose a new dedicated folder. The original folder will not be deleted.";
+"快照已在本機建立，但尚未確認清單，請先重新整理，勿重複匯出。" = "Snapshot was created locally, but the listing is unconfirmed. Refresh before exporting again.";
