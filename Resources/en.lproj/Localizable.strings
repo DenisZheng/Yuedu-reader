@@ -4896,3 +4896,11 @@
 "重設隱私設定" = "Reset Privacy Settings";
 "重設損毀的隱私設定？" = "Reset Corrupted Privacy Settings?";
 "目前的隱私設定資料無法讀取，已暫時進入保護狀態並保留原始資料。重設後將恢復為預設值。" = "The saved privacy settings could not be read. Protected mode is active and the original data has been preserved. Resetting will restore default settings.";
+"搜尋書名" = "Search Title";
+"顯示未讀章數" = "Show Unread Chapters";
+"未讀 %d 章" = "%d unread";
+"匯出 TXT" = "Export TXT";
+"正在匯出…" = "Exporting…";
+"有 %d 章沒有下載" = "%d Chapters Not Downloaded";
+"只會匯出已下載的 %d 章。" = "Only the %d downloaded chapters will be exported.";
+"沒有已下載的章節。" = "No chapters have been downloaded.";

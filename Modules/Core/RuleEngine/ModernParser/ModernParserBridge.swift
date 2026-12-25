@@ -524,6 +524,7 @@ class ModernParserBridge {
         engine.runtimeAccessAllowed = { localAccess() && (overrides?.state.isCurrent ?? true) }
         engine.authenticationKey = runtimeOverrides?.authenticationKey
         engine.bookSource = sourceRuleData.source
+        engine.sourceBridge.preserveLegacyObjectKeyValues = runtimeOverrides?.preserveLegacyObjectKeyValues == true
         engine.analyzeRuleFactory = { [weak self] in self?.makeScriptAnalyzer() }
         let sourceName = sourceRuleData.source.bookSourceName
         let requestExecutor = self.requestExecutor

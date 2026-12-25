@@ -666,9 +666,7 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
     /// Syncs cookies to URLSession.
     func syncCookiesToURLSession(completion: @escaping () -> Void) {
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            for cookie in cookies {
-                HTTPCookieStorage.shared.setCookie(cookie)
-            }
+            CookieStore.keep(cookies)
             DispatchQueue.main.async { completion() }
         }
     }

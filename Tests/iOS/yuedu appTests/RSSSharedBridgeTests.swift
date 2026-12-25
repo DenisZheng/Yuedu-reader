@@ -40,6 +40,30 @@ struct RSSSharedBridgeTests {
         #expect(second == "2")
     }
 
+    @Test("RSS legacy JSON source.put/get behavior survives the book-source variable split")
+    func rssObjectVariablesKeepExistingBehavior() async throws {
+        let url = "https://rss-compat-\(UUID().uuidString).invalid"
+        var source = RSSSource(id: UUID().uuidString, name: "RSS variable fixture", url: url)
+        source.variable = #"{"selected":"old","other":"retained"}"#
+        let runtime = try await RSSRuntime.make(source: source)
+        let values = try await runtime.run { host in
+            try await host.run { bridge in
+                try bridge.withRuleContext(content: "", baseURL: url, scope: RuleData()) { _ in
+                    let before = bridge.evaluateSourceScript("source.get('selected')")
+                    _ = bridge.evaluateSourceScript("source.put('selected','new')")
+                    let after = bridge.evaluateSourceScript("source.get('selected')+'|'+JSON.parse(source.getVariable()).selected+'|'+source.get('other')")
+                    return [before ?? "", after ?? ""]
+                }
+            }
+        }
+        #expect(values == ["old", "new|new|retained"])
+        let json = try #require(runtime.state.snapshot.variableJSON)
+        let object = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String])
+        #expect(object == ["selected": "new", "other": "retained"])
+        #expect(runtime.state.snapshot.values["selected"] == nil)
+        runtime.session.invalidate()
+    }
+
     @Test("RuleData和getString(mContent)/setContent回调实际生效")
     func ruleCallbacks() async throws {
         let source = BookSource(bookSourceUrl: "https://callback.invalid", bookSourceName: "Callback fixture")

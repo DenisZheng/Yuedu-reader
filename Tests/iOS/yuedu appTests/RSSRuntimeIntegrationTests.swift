@@ -590,6 +590,37 @@ struct RSSRuntimeIntegrationTests {
         }
     }
 
+    @Test("RSS JSON source settings survive shared bridge split and persist to the RSS owner")
+    func legacyObjectVariablesPersistAcrossReopen() async throws {
+        try await withStore { store, directory in
+            var fixture = rules(host: hostName())
+            fixture.variable = #"{"selected":"old","other":"retained"}"#
+            let source = fixture
+            store.addSource(source)
+            let first = try await RSSRuntime.make(source: source, owner: store)
+            let result = try await first.run { host in await host.run { bridge in
+                bridge.evaluateSourceScript("let before=source.get('selected'); source.put('selected','new'); before+'|'+JSON.parse(source.getVariable()).selected")
+            } }
+            #expect(result == "old|new")
+            let snapshot = try store.runtimeSnapshot(for: source)
+            #expect(snapshot.values["selected"] == nil)
+            let json = try #require(snapshot.variableJSON)
+            let object = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String])
+            #expect(object == ["selected": "new", "other": "retained"])
+            try await store.flushPersistence()
+            first.session.invalidate()
+            let reopened = RSSStore(storageDirectory: directory)
+            let restoredSource = try #require(reopened.source(id: source.id))
+            let second = try await RSSRuntime.make(source: restoredSource, owner: reopened)
+            let restored = try await second.run { host in await host.run { bridge in
+                bridge.evaluateSourceScript("source.get('selected')+'|'+source.get('other')")
+            } }
+            #expect(restored == "new|retained")
+            second.session.invalidate()
+            try await reopened.flushPersistence()
+        }
+    }
+
     private var html: Data { Data(#"<div class="item"><a href="/one">One</a></div>"#.utf8) }
     private func hostName() -> String { "rss-runtime-\(UUID().uuidString.lowercased()).invalid" }
     private func rules(host: String) -> RSSSource {

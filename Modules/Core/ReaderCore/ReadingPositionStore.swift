@@ -4,6 +4,7 @@ protocol ReadingPositionStore: AnyObject, Sendable {
     func save(_ position: CoreTextReadingPosition, for bookId: String) async
     func load(for bookId: String) async -> CoreTextReadingPosition?
     func loadSync(for bookId: String) -> CoreTextReadingPosition?
+    func savedChapter(for bookId: String) -> Int?
     func flush(for bookId: String) async
     /// Whether the saved position was written by a build whose browser engine gives every
     /// picture one character of a chapter's source text (YueduCoreText 0.11). A position
@@ -12,6 +13,7 @@ protocol ReadingPositionStore: AnyObject, Sendable {
 }
 
 extension ReadingPositionStore {
+    func savedChapter(for bookId: String) -> Int? { loadSync(for: bookId)?.spineIndex }
     /// A store with no files from before 0.11 holds nothing to move.
     func countsPictures(for bookId: String) -> Bool { true }
 }
@@ -61,6 +63,20 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
             }
         }
         return position
+    }
+
+    /// Only the chapter ordinal is needed for the unread count. Do not log
+    /// ordinary absence or reinterpret a corrupt file as a verified position.
+    func savedChapter(for bookId: String) -> Int? {
+        do {
+            let data = try Data(contentsOf: fileURL(for: bookId))
+            return try JSONDecoder().decode(CoreTextReadingPosition.self, from: data).spineIndex
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        } catch {
+            AppLogger.cache("Reading position unavailable for unread count", level: .error)
+            return nil
+        }
     }
 
     func flush(for bookId: String) async {
