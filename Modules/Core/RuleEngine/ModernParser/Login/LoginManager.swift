@@ -604,13 +604,15 @@ final class LoginManager: Sendable {
                 let json = String(decoding: data, as: UTF8.self)
                 state.headerCache[sourceUrl] = json
                 persistHeader(sourceUrl: sourceUrl, raw: json)
+                // Retire the old credential revision in the same critical section as the repair.
+                state.loginInfoRevisions[sourceUrl, default: 0] &+= 1
                 return true
             } catch {
                 AppLogger.parse("login header update failed", error: error)
                 return false
             }
         }
-        if changed { markLoginInfoChanged(sourceUrl: sourceUrl) }
+        if changed { notifyLoginInfoChanged(sourceUrl: sourceUrl) }
     }
 
     /// Remove all login data for a source (Legado `removeLoginHeader`).

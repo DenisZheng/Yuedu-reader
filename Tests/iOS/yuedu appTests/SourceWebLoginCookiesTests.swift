@@ -87,6 +87,69 @@ struct SourceWebLoginCookiesTests {
         #expect(savedHeader(login) == ["token=mine"])
     }
 
+    @Test("repair retires the previous credential revision and notifies after unlocking",
+          .timeLimit(.minutes(1)))
+    func headerRepairRetiresPreviousRevision() throws {
+        let manager = LoginManager.shared
+        let sourceKey = "https://revision-\(UUID().uuidString.lowercased()).invalid"
+        defer { manager.removeLoginHeader(sourceUrl: sourceKey) }
+        let original = ["Cookie": "sid=fixture", "User-Agent": "UA"]
+        manager.storeLoginHeaders(sourceUrl: sourceKey, headers: original)
+        let before = manager.loginInfoRevision(sourceUrl: sourceKey)
+
+        // Read back synchronously from the observer. A notification inside the state
+        // lock would reenter that lock; it must see the already advanced revision.
+        let observed = OSAllocatedUnfairLock(initialState: [UInt64]())
+        let observer = NotificationCenter.default.addObserver(
+            forName: .bookSourceLoginInfoDidChange, object: nil, queue: nil
+        ) { note in
+            guard note.userInfo?["sourceURL"] as? String == sourceKey else { return }
+            let revision = manager.loginInfoRevision(sourceUrl: sourceKey)
+            observed.withLock { $0.append(revision) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        manager.updateLoginHeaders(sourceUrl: sourceKey) { _ in }
+        #expect(manager.getLoginHeaders(sourceUrl: sourceKey) == original)
+        #expect(manager.loginInfoRevision(sourceUrl: sourceKey) == before)
+        #expect(observed.withLock { $0 }.isEmpty)
+
+        manager.updateLoginHeaders(sourceUrl: sourceKey) { $0["Cookie"] = nil }
+        let after = manager.loginInfoRevision(sourceUrl: sourceKey)
+        #expect(after == before &+ 1)
+        #expect(manager.getLoginHeaders(sourceUrl: sourceKey) == ["User-Agent": "UA"])
+        #expect(observed.withLock { $0 } == [after])
+
+        // The pre-repair request may not restore its stale login header or regain
+        // a cookie-mutation lease just because the repair came from this helper.
+        #expect(manager.storeLoginHeader(sourceUrl: sourceKey, raw: "stale", expectedRevision: before) == nil)
+        let ranStale = OSAllocatedUnfairLock(initialState: false)
+        do {
+            try manager.withLoginInfoRevision(sourceUrl: sourceKey, expectedRevision: before) {
+                ranStale.withLock { $0 = true }
+            }
+            Issue.record("Pre-repair credential revision was accepted")
+        } catch is CancellationError {
+            #expect(!ranStale.withLock { $0 })
+        }
+        let current = try manager.withLoginInfoRevision(sourceUrl: sourceKey, expectedRevision: after) { true }
+        #expect(current)
+
+        // Reapplying an identical repair is a no-op; other header fields survive.
+        manager.updateLoginHeaders(sourceUrl: sourceKey) { $0["Cookie"] = nil }
+        #expect(manager.getLoginHeaders(sourceUrl: sourceKey) == ["User-Agent": "UA"])
+        #expect(manager.loginInfoRevision(sourceUrl: sourceKey) == after)
+        #expect(observed.withLock { $0 } == [after])
+
+        // Another writer removed the header; a repair must not resurrect it.
+        manager.removeLoginHeader(sourceUrl: sourceKey)
+        let retired = manager.loginInfoRevision(sourceUrl: sourceKey)
+        manager.updateLoginHeaders(sourceUrl: sourceKey) { $0["Cookie"] = "sid=old" }
+        #expect(manager.getLoginHeader(sourceUrl: sourceKey) == nil)
+        #expect(manager.loginInfoRevision(sourceUrl: sourceKey) == retired)
+        #expect(observed.withLock { $0 } == [after, retired])
+    }
+
     // MARK: - Which cookies belong to a page
 
     @Test("path, Secure and expiry decide too")
