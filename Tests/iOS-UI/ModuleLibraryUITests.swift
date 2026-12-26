@@ -4,7 +4,7 @@ import XCTest
 /// appears, its page lists its lists and sites, and 移除模組 takes it away.
 ///
 /// The fixture is served over HTTP from outside the simulator before the run:
-/// `python3 -m http.server 18766 --bind 127.0.0.1` in a folder holding
+/// `python3 -I scripts/module_library_fixture.py` serves the following synthetic files:
 /// - `uitest-module.json`: id `uitest.module`, title 測試模組, hosts `["localhost"]`, one list
 ///   `new` (新書) requesting `http://localhost:18766/new.html` with rules `li` / `h3@text`;
 ///   Its `search` requests `http://localhost:18766/s.html?k={{keyword}}` with rules `li` /
@@ -301,5 +301,12 @@ final class ModuleLibraryUITests: XCTestCase {
         let knob = module.switches.firstMatch
         (knob.exists ? knob : module).coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
         XCTAssertEqual(module.value as? String, "0", app.debugDescription)
+
+        // FB-336: back to 網路設定 and in again shows what was saved, not what the page first showed.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(sources.waitForExistence(timeout: 5), app.debugDescription)
+        sources.tap()
+        XCTAssertTrue(module.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(module.value as? String, "0", "re-entering shows the saved check")
     }
 }

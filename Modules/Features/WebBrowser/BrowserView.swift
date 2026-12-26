@@ -522,7 +522,31 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
                 return
             }
 
-            let rawText = payload.text
+            let title = ReaderHTMLUtilities.displayText(
+                fromHTMLFragment: payload.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? fallbackTitle
+                    : payload.title
+            )
+            Task { @MainActor in
+                let content = await Self.cleanPageText(payload.text)
+                completion(title, content, payload.html)
+            }
+        }
+    }
+
+    /// The text WebKit read off a page, tidied for a book: lines trimmed, blank lines and the
+    /// cleaner's ads dropped. Off the main thread: it walks every line of the page, and the JS
+    /// completions that call it run on the main thread (回饋中心 #322's follow-up).
+    @concurrent
+    nonisolated static func cleanPageText(
+        _ raw: String,
+        clean: @Sendable (String) -> String = { BookSourceFetcher.cleanChapterContent($0) }
+    ) async -> String {
+        SourcePerfTrace.span(
+            "browser.pageText", "chars=\(raw.utf16.count) main=\(Thread.isMainThread)", thresholdMs: 5,
+            measuresCPU: true
+        ) {
+            let trimmed = raw
                 .components(separatedBy: .newlines)
                 .map { line -> String in
                     var s = line
@@ -532,13 +556,7 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
                 }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 .joined(separator: "\n")
-            let content = BookSourceFetcher.cleanChapterContent(rawText)
-            let title = ReaderHTMLUtilities.displayText(
-                fromHTMLFragment: payload.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? fallbackTitle
-                    : payload.title
-            )
-            completion(title, content, payload.html)
+            return clean(trimmed)
         }
     }
 
@@ -549,18 +567,11 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
                 fromHTMLFragment: (t as? String) ?? (self?.pageTitle ?? "未知書名")
             )
             webView.evaluateJavaScript(contentExtractJS) { text, _ in
-                let raw = ((text as? String) ?? "")
-                    .components(separatedBy: .newlines)
-                    .map { line -> String in
-                        var s = line
-                        while let f = s.first, f == " " || f == "\t" || f == "\r" { s.removeFirst() }
-                        while let l = s.last, l == " " || l == "\t" || l == "\r" { s.removeLast() }
-                        return s
-                    }
-                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                    .joined(separator: "\n")
-                let content = BookSourceFetcher.cleanChapterContent(raw)
-                completion(title, content)
+                let raw = (text as? String) ?? ""
+                Task { @MainActor in
+                    let content = await Self.cleanPageText(raw)
+                    completion(title, content)
+                }
             }
         }
     }
@@ -655,9 +666,7 @@ class BrowserState: NSObject, ObservableObject, WKNavigationDelegate {
     /// Syncs cookies to URLSession.
     func syncCookiesToURLSession(completion: @escaping () -> Void) {
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            for cookie in cookies {
-                HTTPCookieStorage.shared.setCookie(cookie)
-            }
+            CookieStore.keep(cookies)
             DispatchQueue.main.async { completion() }
         }
     }
@@ -1016,6 +1025,9 @@ struct BrowserPage: View {
                 }
             }
         } else {
+            // The page the text is read from: tidying it runs off the main thread, and the
+            // reader may have moved on to another page by the time it is done.
+            let sourceURL = browser.currentURL
             browser.extractContentPayload { title, content, html in
                 guard content.count >= 200 else {
                     isExtracting = false
@@ -1030,7 +1042,7 @@ struct BrowserPage: View {
                         content: html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? content : html,
                         title: displayTitle,
                         author: "網路",
-                        sourceURL: browser.currentURL,
+                        sourceURL: sourceURL,
                         format: .plainText
                     )
                     isExtracting = false

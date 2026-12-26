@@ -3,7 +3,8 @@ import Foundation
 
 extension Notification.Name {
     /// Posted only after a user action changes a source variable: an editor save,
-    /// or a login-sheet script (登录 / loginUi buttons) calling `source.setVariable`.
+    /// or a login-sheet script (登录 / loginUi buttons) calling `source.setVariable` or
+    /// `source.put`.
     ///
     /// Rule JS also calls `source.setVariable(...)` while discover/content is
     /// running. Broadcasting those internal writes would cancel and restart the
@@ -67,6 +68,9 @@ struct SourceRuntimeOverrides: Sendable {
     var state: any SourceRuntimeStateAccess
     var headerScope: SourceRequestHeaderScope? = nil
     var scriptTimeout: TimeInterval = 30
+    // RSS has its own durable variable owner and has not undergone the book-source migration.
+    // Keep its existing object-variable compatibility until that migration is separately verified.
+    var preserveLegacyObjectKeyValues: Bool = false
 }
 
 /// Persistent runtime state owned by an imported Legado book source.
@@ -91,17 +95,29 @@ final class BookSourceRuntimeStateStore: SourceRuntimeStateAccess, @unchecked Se
 
     private static let variableKey = "sourceVariableJSON"
     private static let keyValuesKey = "sourceKeyValues"
+    /// Set once the variable's strings were copied into the key/value store, or once this
+    /// build wrote a variable (`splitKeyValuesFromVariable`).
+    private static let keyValuesSplitKey = "keyValuesSplitFromVariable"
+    private static let userValueRevisionKey = "userValueRevision"
 
     /// The one suite every source shared until 2026-10-29, emptied into the per-source suites
     /// on first use; each source's suite is this name followed by its digest.
     private let sharedSuiteName: String
+    private let quarantineDirectory: URL?
     private let queue = DispatchQueue(label: "com.yuedu.bookSourceRuntimeState")
     /// Suites already opened, by suite name. Touched only on `queue`.
     private var suites: [String: UserDefaults] = [:]
 
     /// `sharedSuiteName` is a test's own; the app uses the default.
-    init(sharedSuiteName: String = "com.yuedu.bookSourceRuntimeState") {
+    init(sharedSuiteName: String = "com.yuedu.bookSourceRuntimeState", quarantineDirectory: URL? = nil) {
         self.sharedSuiteName = sharedSuiteName
+        // App-private, outside Documents and any portable folder sync. Tests
+        // may inject an isolated destination; never write their data to production.
+        self.quarantineDirectory = quarantineDirectory ?? (
+            sharedSuiteName == "com.yuedu.bookSourceRuntimeState"
+                ? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("SourceVariableQuarantine", isDirectory: true) : nil
+        )
         queue.sync { moveSharedSuiteIntoSourceSuites() }
     }
 
@@ -128,6 +144,10 @@ final class BookSourceRuntimeStateStore: SourceRuntimeStateAccess, @unchecked Se
             }
             guard defaults.string(forKey: Self.variableKey) != json else { return }
             defaults.set(json, forKey: Self.variableKey)
+            // This build never puts into the variable: nothing in it is for `source.get`.
+            if !defaults.bool(forKey: Self.keyValuesSplitKey) {
+                defaults.set(true, forKey: Self.keyValuesSplitKey)
+            }
         }
     }
 
@@ -176,6 +196,44 @@ final class BookSourceRuntimeStateStore: SourceRuntimeStateAccess, @unchecked Se
         }
     }
 
+    /// Stores a value a script wrote because the user pressed something in the login sheet,
+    /// and tells live consumers, as `setUserSourceVariableJSON` does: the source's discover
+    /// rules may read it with `source.get`.
+    func setUserSourceValue(_ value: String, for sourceUrl: String, key entryKey: String) {
+        let previous = sourceValue(for: sourceUrl, key: entryKey)
+        setSourceValue(value, for: sourceUrl, key: entryKey)
+        guard previous != value else { return }
+        queue.sync {
+            let defaults = defaults(for: sourceUrl)
+            defaults.set(defaults.integer(forKey: Self.userValueRevisionKey) + 1, forKey: Self.userValueRevisionKey)
+        }
+        NotificationCenter.default.post(
+            name: .bookSourceUserVariableDidChange,
+            object: nil,
+            userInfo: ["sourceURL": sourceUrl]
+        )
+    }
+
+    /// Counts the values `setUserSourceValue` changed: part of what a cached discover category
+    /// list was built from, since its rules may read them with `source.get`.
+    func userValueRevision(for sourceUrl: String) -> Int {
+        queue.sync { defaults(for: sourceUrl).integer(forKey: Self.userValueRevisionKey) }
+    }
+
+    /// Removes `entryKeys` from the source's key/value store. Returns whether any was there.
+    @discardableResult
+    func removeSourceValues(_ entryKeys: [String], for sourceUrl: String) -> Bool {
+        queue.sync {
+            let defaults = defaults(for: sourceUrl)
+            var values = defaults.dictionary(forKey: Self.keyValuesKey) as? [String: String] ?? [:]
+            let present = entryKeys.filter { values[$0] != nil }
+            guard !present.isEmpty else { return false }
+            for key in present { values.removeValue(forKey: key) }
+            defaults.set(values, forKey: Self.keyValuesKey)
+            return true
+        }
+    }
+
     /// Opens (once) the suite holding `sourceUrl`'s state. Call on `queue`.
     private func defaults(for sourceUrl: String) -> UserDefaults {
         defaults(suiteName: suiteName(for: sourceUrl))
@@ -188,8 +246,89 @@ final class BookSourceRuntimeStateStore: SourceRuntimeStateAccess, @unchecked Se
             // NSGlobalDomain, which a `com.yuedu.…` name never is.
             preconditionFailure("UserDefaults refused suite \(suiteName)")
         }
+        if quarantineRunawayVariable(in: defaults) {
+            splitKeyValuesFromVariable(in: defaults, suiteName: suiteName)
+        }
         suites[suiteName] = defaults
         return defaults
+    }
+
+    /// A variable this long that also holds `runawayEscapeRun` is one `source.put` nested
+    /// into itself, not settings.
+    static let runawayVariableLength = 4 * 1024 * 1024
+    /// Each nesting escapes the backslashes of the one inside it, so a run of 2ⁿ−1 backslashes
+    /// marks n levels; settings never hold 64 in a row.
+    static let runawayEscapeRun = String(repeating: "\\", count: 64)
+
+    /// Old source.put could grow its own escaped variable without bound. Do
+    /// not clear it until an app-private, exclusive byte-for-byte copy exists.
+    /// On storage failure, leave the source owner unchanged and skip the split
+    /// (which would otherwise attempt a second massive allocation).
+    private func quarantineRunawayVariable(in defaults: UserDefaults) -> Bool {
+        guard let json = defaults.string(forKey: Self.variableKey),
+              (json as NSString).length > Self.runawayVariableLength,
+              json.contains(Self.runawayEscapeRun) else { return true }
+        guard let quarantineDirectory else { return false }
+        do {
+            try FileManager.default.createDirectory(at: quarantineDirectory, withIntermediateDirectories: true)
+            let fileURL = quarantineDirectory.appendingPathComponent(UUID().uuidString + ".json")
+            try Data().write(to: fileURL, options: .withoutOverwriting)
+            do {
+                let file = try FileHandle(forWritingTo: fileURL)
+                defer { try? file.close() }
+                let bytes = json.utf8
+                var start = bytes.startIndex
+                while start < bytes.endIndex {
+                    let end = bytes.index(start, offsetBy: 256 * 1024, limitedBy: bytes.endIndex) ?? bytes.endIndex
+                    try file.write(contentsOf: Data(bytes[start..<end]))
+                    start = end
+                }
+                try file.synchronize()
+                try file.close()
+            } catch {
+                // An incomplete app-created quarantine is not a usable backup.
+                try? FileManager.default.removeItem(at: fileURL)
+                throw error
+            }
+            defaults.removeObject(forKey: Self.variableKey)
+            AppLogger.parse("Runaway source variable quarantined")
+            return true
+        } catch {
+            AppLogger.parse("Source variable quarantine failed; original preserved", level: .error)
+            return false
+        }
+    }
+
+    /// Builds before 583691ad stored `source.put` inside a JSON-object variable. Copies each
+    /// string the variable holds into the key/value store, once, when the suite is first opened,
+    /// before any script of this build reads or writes it, so a login token or a discover filter
+    /// choice put there is still found (a put always stored a string). A key the store already
+    /// holds keeps its value: `java.put` with no book in scope wrote it there, and in Legado
+    /// that is `source.put` (`AnalyzeRule.put` falls back to `source?.put`), one store with
+    /// one value per key, while the variable's copy may be a setting `setVariable` wrote.
+    ///
+    /// Delete with `quarantineRunawayVariable`, once no install can carry a variable written by a
+    /// build before this fix (3.0.4 and earlier).
+    private func splitKeyValuesFromVariable(in defaults: UserDefaults, suiteName: String) {
+        guard !defaults.bool(forKey: Self.keyValuesSplitKey),
+              let json = defaults.string(forKey: Self.variableKey) else { return }
+        defaults.set(true, forKey: Self.keyValuesSplitKey)
+        let object: [String: Any]
+        do {
+            guard let parsed = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return }
+            object = parsed
+        } catch {
+            // An opaque token or a broken payload: earlier builds put nothing into it.
+            return
+        }
+        let strings = object.compactMapValues { $0 as? String }
+        guard !strings.isEmpty else { return }
+        var values = defaults.dictionary(forKey: Self.keyValuesKey) as? [String: String] ?? [:]
+        values.merge(strings) { stored, _ in stored }
+        defaults.set(values, forKey: Self.keyValuesKey)
+        AppLogger.parse("⟐ source.put values moved out of the variable", context: [
+            "suite": suiteName, "keys": "\(strings.count)"
+        ])
     }
 
     /// Moves what earlier builds kept in the one shared suite —
@@ -210,7 +349,9 @@ final class BookSourceRuntimeStateStore: SourceRuntimeStateAccess, @unchecked Se
             if !didPurge, parts[2] == Self.keyValuesKey, let entries = value as? [String: String] {
                 value = purgeLegacyAndroidIds(entries)
             }
-            defaults(suiteName: "\(sharedSuiteName).\(parts[1])").set(value, forKey: String(parts[2]))
+            // Written straight to the suite, not through `defaults(suiteName:)`: opening it there
+            // would run `splitKeyValuesFromVariable` before its variable arrives, and cache it.
+            UserDefaults(suiteName: "\(sharedSuiteName).\(parts[1])")?.set(value, forKey: String(parts[2]))
             moved += 1
         }
         UserDefaults.standard.removePersistentDomain(forName: sharedSuiteName)

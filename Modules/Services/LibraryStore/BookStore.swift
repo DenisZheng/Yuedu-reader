@@ -63,6 +63,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
     /// Every refresh that moved chapters to other indices. An event, not state: the full-screen
     /// reader does not observe the store, so it takes this with `onReceive`.
     let chapterRenumberings = PassthroughSubject<ChapterRenumbering, Never>()
+    let readingPlaceWritten = PassthroughSubject<UUID, Never>()
     private var records: [ReadingBook] {
         get { recordStorage.values }
         set { replaceRecords(newValue) }
@@ -2750,7 +2751,10 @@ class BookStore: @MainActor ObservableObject, BookProvider {
             "storedSpine": stored?.spineIndex ?? -1,
             "carriedTo": stored.map { renumbering.position(for: $0).spineIndex } ?? -1,
         ])
-        await MainActor.run { chapterRenumberings.send(renumbering) }
+        await MainActor.run {
+            chapterRenumberings.send(renumbering)
+            readingPlaceWritten.send(bookId)
+        }
     }
 
     private struct MergePlan {

@@ -351,8 +351,12 @@ final class SingleWriteHTTPExchange: SourceRequestTask, @unchecked Sendable {
         let cookies = head.values(for: "Set-Cookie").flatMap {
             HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": $0], for: url)
         }
-        guard !cookies.isEmpty else { return }
-        storage.setCookies(cookies, for: url, mainDocumentURL: request.mainDocumentURL ?? url)
+        // Ordinary RSS feeds historically only used their session cookie jar here.
+        // A source must explicitly opt into saveCookies before we also mirror into the
+        // default browser store; owned RSS rule requests disable automatic cookies.
+        CookieStore.keepResponseCookies(
+            cookies, from: url, mainDocumentURL: request.mainDocumentURL ?? url, in: storage,
+            mirrorToWebView: savesCookies)
     }
 
     private func armIdleTimer() {

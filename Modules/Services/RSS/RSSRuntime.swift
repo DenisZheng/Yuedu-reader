@@ -39,7 +39,7 @@ struct RSSRuntime: Sendable {
                                                propertiesJSON: properties, state: RSSRuntimeState(initial, authenticationKey: authenticationKey),
                                                headerScope: SourceRequestHeaderScope(urls: [source.sourceKey, source.loginUrl ?? ""].compactMap {
                                                    URL(string: LegadoRSSScraper.normalizedRequestURL(RSSSource.strippingLegadoURLOptions($0)))
-                                               }))
+                                               }), preserveLegacyObjectKeyValues: true)
         let session = BookSourceSession.session(for: scriptSource(source), runtimeOverrides: overrides, requestSession: requestSession)
         guard let state = session.runtimeOverrides?.state as? RSSRuntimeState else { throw ScraperError.invalidRule("runtime") }
         if let owner, let ticket, !(await owner.registerRuntime(state, source: source, ticket: ticket)) {
