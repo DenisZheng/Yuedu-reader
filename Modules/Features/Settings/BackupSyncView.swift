@@ -17,6 +17,15 @@ struct BackupSyncView: View {
                             detail: webDAVDetail
                         )
                     }
+                    NavigationLink {
+                        FolderSyncView()
+                    } label: {
+                        syncRow(
+                            icon: "folder.badge.gearshape",
+                            title: localized("iCloud Drive 資料夾同步"),
+                            detail: localized("透過檔案 App 手動同步")
+                        )
+                    }
                 } header: {
                     Text(localized("備份與同步方式"))
                         .foregroundStyle(DSColor.textSecondary)
@@ -68,6 +77,6 @@ struct BackupSyncView: View {
 }
 
 #Preview {
-    BackupSyncView()
+    BackupSyncView().environmentObject(BookStore())
 }
 

@@ -355,6 +355,10 @@ extension ReaderView {
             return
         }
         isLoadingPipeline = true
+        if txtFolderWitness != nil { readerSessionCoordinator?.navigator.invalidateFolderTXTEvidence() }
+        let folderTXTLoadGeneration = epubRenderer.advanceTXTLoadGeneration()
+        txtFolderWitness = nil
+        txtFolderEngineID = nil
         txtIndexReady = false
         showTXTIndexFailure = false
         // 重試 on 「無法開啟書籍」 comes through here, back to the opening state.
@@ -458,6 +462,7 @@ extension ReaderView {
                         )
                     }.value
 
+                    guard self.epubRenderer.txtLoadGeneration == folderTXTLoadGeneration else { return }
                     guard self.book?.id == targetBook.id else {
                         self.isLoadingPipeline = false
                         self.isRestoringPosition = false
@@ -497,8 +502,25 @@ extension ReaderView {
                     )
                     let mappedChapterIndexes = completion.indexes
 
-                    guard self.book?.id == targetBook.id else { return }
-                    txtIndexReady = true
+                    guard self.epubRenderer.txtLoadGeneration == folderTXTLoadGeneration,
+                          self.book?.id == targetBook.id else { return }
+                    let supportsFolderProof = FolderSyncLibraryAdapter.supports(targetBook)
+                    let witness = supportsFolderProof
+                        ? FolderTXTIndexWitness(file: preparation.mappedTextFile, indexes: mappedChapterIndexes)
+                        : nil
+                    let pending: FolderTXTPendingPosition?
+                    if witness != nil, let positions = dependencies.readingPositionStore as? JSONFileReadingPositionStore {
+                        do {
+                            if try positions.folderSyncItem(bookID: targetBook.id) == nil {
+                                pending = try positions.pendingFolderTXTPosition(bookID: targetBook.id)
+                            } else { pending = nil }
+                        }
+                        catch {
+                            AppLogger.cache("[FolderSync] TXT pending verification unreadable", level: .error)
+                            pending = nil
+                        }
+                    } else { pending = nil }
+                    txtIndexReady = pending == nil
                     // Re-read the canonical migrated location before the final
                     // engine can restore/settle against the corrected index.
                     if completion.restoredPosition != nil {
@@ -513,15 +535,32 @@ extension ReaderView {
                         mappedChapterIndexes: mappedChapterIndexes,
                         mappedTextFile: preparation.mappedTextFile
                     )
+                    let beforeReady: EPUBPageRenderer.TXTBeforeReadyAction?
+                    if let pending, let witness {
+                        beforeReady = { engine, readyGeneration in
+                            await self.verifyPendingFolderTXTPosition(pending, witness: witness,
+                                                                      bookID: targetBook.id, engine: engine,
+                                                                      readyGeneration: readyGeneration)
+                        }
+                    } else { beforeReady = nil }
                     self.applyTXTReaderPhase(
                         book: targetBook,
                         title: bookTitle,
                         document: finalDocument,
                         builder: finalBuilder,
-                        settings: self.readerRenderSettings(for: self.activeReaderDisplayMode)
+                        settings: self.readerRenderSettings(for: self.activeReaderDisplayMode),
+                        completesPipeline: beforeReady == nil,
+                        beforeReady: beforeReady
                     )
+                    // This is the engine built from the completed canonical
+                    // map, never the early preview or a previous load.
+                    if let witness, let engine = epubRenderer.engine {
+                        txtFolderWitness = witness
+                        txtFolderEngineID = ObjectIdentifier(engine)
+                    }
                 } catch {
-                    guard self.book?.id == targetBook.id else { return }
+                    guard self.epubRenderer.txtLoadGeneration == folderTXTLoadGeneration,
+                          self.book?.id == targetBook.id else { return }
                     AppLogger.error("TXT reader preparation failed", error: error)
                     showTXTIndexFailure = true
                     setReaderChromeVisible(true)
@@ -552,7 +591,8 @@ extension ReaderView {
         document: any BookDocument,
         builder: any AttributedStringBuilding,
         settings: ReaderRenderSettings,
-        completesPipeline: Bool = true
+        completesPipeline: Bool = true,
+        beforeReady: EPUBPageRenderer.TXTBeforeReadyAction? = nil
     ) {
         applyDocument(document)
         attachTranslationSource()
@@ -560,7 +600,8 @@ extension ReaderView {
             attributedBuilder: builder,
             bookIdentifier: book.id.uuidString,
             renderSize: currentReaderRenderSize,
-            settings: settings
+            settings: settings,
+            beforeReady: beforeReady
         )
 
         if document.tableOfContents.isEmpty {
@@ -577,6 +618,51 @@ extension ReaderView {
         if completesPipeline {
             isLoadingPipeline = false
             isRestoringPosition = false
+        }
+    }
+
+    /// Only the actual first-open renderer may authenticate a pending numeric
+    /// TXT position. The canonical index is already published by the migration
+    /// service, and the chapter's source-text offsets must match the saved proof.
+    private func verifyPendingFolderTXTPosition(_ pending: FolderTXTPendingPosition,
+                                               witness: FolderTXTIndexWitness, bookID: UUID,
+                                               engine: any PageRenderingProvider, readyGeneration: UUID) async {
+        guard book?.id == bookID, epubRenderer.isCurrentTXTReadyAction(readyGeneration, engine: engine),
+              txtFolderEngineID == ObjectIdentifier(engine) else { return }
+        defer {
+            // A superseded load must never make the new reader ready.
+            if book?.id == bookID, epubRenderer.isCurrentTXTReadyAction(readyGeneration, engine: engine),
+               txtFolderEngineID == ObjectIdentifier(engine) {
+                txtIndexReady = true
+                isLoadingPipeline = false
+                isRestoringPosition = false
+            }
+        }
+        guard !Task.isCancelled, pending.item.spineIndex >= 0,
+              let navigator = readerSessionCoordinator?.navigator,
+              let generation = navigator.folderTXTSaveGeneration else { return }
+        // Fail before additional chapter layout if the effective receiver map,
+        // asset digest, parser version, or encoding differs.
+        guard let identity = try? await witness.identity(), identity == pending.proof.identity,
+              book?.id == bookID, epubRenderer.isCurrentTXTReadyAction(readyGeneration, engine: engine),
+              txtFolderEngineID == ObjectIdentifier(engine) else { return }
+        let outcome = await engine.preloadChapter(at: pending.item.spineIndex)
+        guard outcome.isReady, book?.id == bookID, epubRenderer.isCurrentTXTReadyAction(readyGeneration, engine: engine),
+              txtFolderEngineID == ObjectIdentifier(engine),
+              engine.layouts[pending.item.spineIndex]?.isPartial == false,
+              let rendered = engine.chapterText(forSpine: pending.item.spineIndex) else { return }
+        let evidence = FolderTXTSaveEvidence(witness: witness, renderedText: rendered)
+        let proof = await evidence.proof(for: pending.item.position)
+        guard let proof, proof == pending.proof,
+              !Task.isCancelled, book?.id == bookID, epubRenderer.isCurrentTXTReadyAction(readyGeneration, engine: engine),
+              txtFolderEngineID == ObjectIdentifier(engine),
+              engine.layouts[pending.item.spineIndex]?.isPartial == false,
+              engine.chapterText(forSpine: pending.item.spineIndex) == rendered else { return }
+        if navigator.commitVerifiedFolderTXTPosition(pending, actualProof: proof, bookID: bookID,
+                                                       expectedGeneration: generation) == .applied {
+            // Restored numeric position is safe only now. Reuse the existing
+            // opening restore path before the renderer announces readiness.
+            refreshInitialRestoreState()
         }
     }
 

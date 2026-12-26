@@ -138,11 +138,20 @@ struct ReaderWindowObstructionsTests {
         #expect(latest.windowHeight == host.window.bounds.height)
         let safeArea = host.window.safeAreaInsets
         #expect(latest.sideSafeArea == ReaderSideInsets(left: safeArea.left, right: safeArea.right))
-        guard #available(iOS 27.1, *) else { return }
-        let occlusions = host.window.reservedRegions(kind: .occlusion).map(\.frame)
-        let folds = host.window.reservedRegions(kind: .division, options: .includeInactive).map(\.frame)
-        #expect(Self.same(latest.occlusions, occlusions), "reported \(latest.occlusions), window \(occlusions)")
-        #expect(Self.same(latest.folds, folds), "reported \(latest.folds), window \(folds)")
+        // Match the production reporter's compiler and runtime availability gates.
+        // A runtime check alone still type-checks missing UIKit API on the 26.x SDK.
+        #if compiler(>=6.4)
+        if #available(iOS 27.1, *) {
+            let occlusions = host.window.reservedRegions(kind: .occlusion).map(\.frame)
+            let folds = host.window.reservedRegions(kind: .division, options: .includeInactive).map(\.frame)
+            #expect(Self.same(latest.occlusions, occlusions), "reported \(latest.occlusions), window \(occlusions)")
+            #expect(Self.same(latest.folds, folds), "reported \(latest.folds), window \(folds)")
+            return
+        }
+        #endif
+        // Older SDK/runtime builds report window side safe areas only.
+        #expect(latest.occlusions.isEmpty)
+        #expect(latest.folds.isEmpty)
     }
 
     /// A reader pushed into a tab: the tab keeps its tab bar's side after the reader hides the

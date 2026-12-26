@@ -112,6 +112,11 @@ final class ReaderSessionCoordinator: ObservableObject {
 
     @discardableResult
     func send(_ action: ReaderAction) -> [ReaderEffect] {
+        send(action, folderTXTEvidence: nil)
+    }
+
+    @discardableResult
+    func send(_ action: ReaderAction, folderTXTEvidence: FolderTXTSaveEvidence?) -> [ReaderEffect] {
         switch action {
         case .restore:
             return []
@@ -121,7 +126,8 @@ final class ReaderSessionCoordinator: ObservableObject {
                 at: position,
                 pageIndex: pageIndex,
                 totalPages: totalPages,
-                persist: persist
+                persist: persist,
+                folderTXTEvidence: folderTXTEvidence
             )
             return persist ? [.persistPosition(position)] : []
 

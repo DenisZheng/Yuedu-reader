@@ -196,8 +196,22 @@ struct MangaBitmapDecodeTests {
     """
 
     static func image(width: Int, height: Int, scrambled: Bool) throws -> Data {
-        var rows = (0..<height).map { row -> [UInt8] in
-            (0..<width).flatMap { column in [UInt8((row % 128) * 2), UInt8((column % 32) * 8), UInt8(255 - (row % 128) * 2), 255] }
+        // Keep the fixture's RGBA bytes explicit; nested generic maps can exhaust the type checker.
+        var rows = [[UInt8]]()
+        rows.reserveCapacity(height)
+        for row in 0..<height {
+            let red = UInt8((row % 128) * 2)
+            let blue = UInt8(255 - (row % 128) * 2)
+            var pixels = [UInt8]()
+            pixels.reserveCapacity(width * 4)
+            for column in 0..<width {
+                let green = UInt8((column % 32) * 8)
+                pixels.append(red)
+                pixels.append(green)
+                pixels.append(blue)
+                pixels.append(255)
+            }
+            rows.append(pixels)
         }
         if scrambled {
             let original = rows

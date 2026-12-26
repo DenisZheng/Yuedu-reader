@@ -17,6 +17,33 @@ extension ReadingPositionStore {
 }
 
 final class JSONFileReadingPositionStore: ReadingPositionStore {
+    // All instances target the same per-book files. Serialize the short write
+    // critical section so a confirmed folder replacement cannot race reader saves.
+    private static let positionWriteLock = NSLock()
+    // Same-process active reader ownership, including a closing reader's queued save.
+    // Keyed by the actual position path (not only UUID): fixture/device stores can
+    // hold separate position folders. All accesses take the existing write lock.
+    private nonisolated(unsafe) static var activeReaders: [String: Int] = [:]
+
+    final class ReaderLease: Sendable {
+        fileprivate let key: String
+        // Accessed only under the same lock that publishes a position.
+        fileprivate nonisolated(unsafe) var saveGeneration: UInt64 = 0
+        fileprivate init(key: String) { self.key = key }
+
+        func advanceSaveGeneration() -> UInt64 {
+            JSONFileReadingPositionStore.positionWriteLock.withLock {
+                saveGeneration &+= 1
+                return saveGeneration
+            }
+        }
+
+        var currentSaveGeneration: UInt64 {
+            JSONFileReadingPositionStore.positionWriteLock.withLock { saveGeneration }
+        }
+        deinit { JSONFileReadingPositionStore.releaseReaderLease(key) }
+    }
+
     private let baseURL: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -29,12 +56,54 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
         baseURL.appendingPathComponent("\(bookId).json")
     }
 
+    private func readerKey(for bookId: String) -> String {
+        fileURL(for: bookId).standardizedFileURL.path
+    }
+
+    func retainReaderLease(for bookId: String) -> ReaderLease {
+        let key = readerKey(for: bookId)
+        Self.positionWriteLock.withLock {
+            Self.activeReaders[key, default: 0] += 1
+        }
+        return ReaderLease(key: key)
+    }
+
+    private static func releaseReaderLease(_ key: String) {
+        positionWriteLock.withLock {
+            if let count = activeReaders[key], count > 1 { activeReaders[key] = count - 1 }
+            else { activeReaders.removeValue(forKey: key) }
+        }
+    }
+
     func save(_ position: CoreTextReadingPosition, for bookId: String) async {
+        await save(position, for: bookId, folderTXTProof: nil)
+    }
+
+    // The optional TXT witness is committed in the same atomic file as the actual
+    // reader location. All other ordinary writers clear it and cannot forge a
+    // relationship from whichever chapter map or settings happen to be current.
+    func save(_ position: CoreTextReadingPosition, for bookId: String, folderTXTProof: FolderTXTPositionProof?,
+              readerLease: ReaderLease? = nil, expectedGeneration: UInt64? = nil) async {
         // A converted book's text version, from its reader (`ConvertedTextVersions`).
-        let textVersion = ConvertedTextVersions.shared.version(for: bookId)
-        guard let data = try? encoder.encode(StoredPosition(position, textVersion: textVersion)) else { return }
-        let url = fileURL(for: bookId)
-        try? data.write(to: url, options: .atomic)
+        Self.positionWriteLock.withLock {
+            // The save can leave MainActor before entering this write lock.
+            // A retired renderer's witness must not publish even in that gap.
+            if folderTXTProof != nil, expectedGeneration == nil { return }
+            if let expectedGeneration {
+                guard let readerLease, readerLease.key == readerKey(for: bookId),
+                      readerLease.saveGeneration == expectedGeneration,
+                      Self.activeReaders[readerLease.key, default: 0] > 0 else { return }
+            }
+            let textVersion = ConvertedTextVersions.shared.version(for: bookId)
+            let item = ReadingPositionSyncItem(bookId: bookId, position: position,
+                                               countsPictures: true, textVersion: textVersion)
+            let proof = folderTXTProof.flatMap {
+                $0.verifies(item, assetSHA256: $0.identity.assetSHA256) ? $0 : nil
+            }
+            guard let data = try? encoder.encode(StoredPosition(position, textVersion: textVersion, folderTXTProof: proof)) else { return }
+            let url = fileURL(for: bookId)
+            try? data.write(to: url, options: .atomic)
+        }
         AppLogger.cache("[ProgressTrace][PositionStore] save bookId=\(bookId) spine=\(position.spineIndex) charOffset=\(position.charOffset)")
     }
 
@@ -86,13 +155,16 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
         var translationOffset: Int?
         var countsPictures: Bool?
         var textVersion: Int?
+        var folderTXTProof: FolderTXTPositionProof?
 
-        init(_ position: CoreTextReadingPosition, countsPictures: Bool? = true, textVersion: Int?) {
+        init(_ position: CoreTextReadingPosition, countsPictures: Bool? = true, textVersion: Int?,
+             folderTXTProof: FolderTXTPositionProof? = nil) {
             spineIndex = position.spineIndex
             charOffset = position.charOffset
             translationOffset = position.translationOffset
             self.countsPictures = countsPictures
             self.textVersion = textVersion
+            self.folderTXTProof = folderTXTProof
         }
     }
 
@@ -132,12 +204,190 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
         }
     }
 
+    /// Strict per-book read: absence is distinguished from failure/corruption.
+    /// Folder snapshots must not infer deletion from syncItems() filtering an error.
+    func folderSyncItem(bookID: UUID) throws -> ReadingPositionSyncItem? {
+        try folderSyncRecord(bookID: bookID)?.item
+    }
+
+    func folderSyncRecord(bookID: UUID) throws -> FolderSyncPositionRecord? {
+        try Self.positionWriteLock.withLock { try readFolderSyncRecord(bookID: bookID) }
+    }
+
+    private func readFolderSyncItem(bookID: UUID) throws -> ReadingPositionSyncItem? {
+        try readFolderSyncRecord(bookID: bookID)?.item
+    }
+
+    private func readFolderSyncRecord(bookID: UUID) throws -> FolderSyncPositionRecord? {
+        let url = fileURL(for: bookID.uuidString)
+        let file: FileHandle
+        do { file = try FileHandle(forReadingFrom: url) }
+        catch let error as NSError where
+            (error.domain == NSCocoaErrorDomain &&
+             (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)) ||
+            (error.domain == NSPOSIXErrorDomain && error.code == Int(POSIXErrorCode.ENOENT.rawValue)) {
+            return nil
+        }
+        defer { try? file.close() }
+        guard let bytes = try file.read(upToCount: 8193), bytes.count <= 8192 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let saved = try JSONDecoder().decode(StoredPosition.self, from: bytes)
+        let item = ReadingPositionSyncItem(bookId: bookID.uuidString, saved)
+        guard item.spineIndex >= 0, item.charOffset >= 0,
+              item.translationOffset.map({ $0 >= 0 }) ?? true else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return FolderSyncPositionRecord(item: item, txtProof: saved.folderTXTProof)
+    }
+
+    private func pendingTXTURL(for bookID: UUID) -> URL {
+        baseURL.appendingPathComponent(bookID.uuidString + ".txt-folder-pending.json")
+    }
+
+    private func readPendingFolderTXTPosition(bookID: UUID) throws -> FolderTXTPendingPosition? {
+        let file: FileHandle
+        do { file = try FileHandle(forReadingFrom: pendingTXTURL(for: bookID)) }
+        catch let error as NSError where
+            (error.domain == NSCocoaErrorDomain &&
+             (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)) ||
+            (error.domain == NSPOSIXErrorDomain && error.code == Int(POSIXErrorCode.ENOENT.rawValue)) {
+            return nil
+        }
+        defer { try? file.close() }
+        guard let data = try file.read(upToCount: 8193), data.count <= 8192 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return try JSONDecoder().decode(FolderTXTPendingPosition.self, from: data)
+    }
+
+    func pendingFolderTXTPosition(bookID: UUID) throws -> FolderTXTPendingPosition? {
+        try Self.positionWriteLock.withLock { try readPendingFolderTXTPosition(bookID: bookID) }
+    }
+
+    /// A fresh TXT may receive a candidate, but never a numeric position before
+    /// its actual chapter map/renderer has verified the saved coordinate space.
+    /// Existing positions are intentionally not replaced in this bounded path.
+    func queueFolderTXTPosition(_ pending: FolderTXTPendingPosition, bookID: UUID) -> FolderSyncPositionReceipt {
+        Self.positionWriteLock.withLock {
+            guard pending.item.bookId == bookID.uuidString,
+                  pending.proof.verifies(pending.item, assetSHA256: pending.proof.identity.assetSHA256) else {
+                return .txtCoordinatesUnverified
+            }
+            guard Self.activeReaders[readerKey(for: bookID.uuidString)] == nil else { return .activeReader }
+            do {
+                guard try readFolderSyncItem(bookID: bookID) == nil else { return .conflict }
+                if let previous = try readPendingFolderTXTPosition(bookID: bookID) {
+                    return previous == pending ? .txtVerificationPending : .conflict
+                }
+                // Publish a complete proposal exclusively. An interrupted private
+                // stage can never leave a partially visible pending record.
+                let temp = baseURL.appendingPathComponent(".folder-sync-proposal-" + UUID().uuidString)
+                try JSONEncoder().encode(pending).write(to: temp, options: .withoutOverwriting)
+                defer { try? FileManager.default.removeItem(at: temp) }
+                try FileManager.default.linkItem(at: temp, to: pendingTXTURL(for: bookID))
+                return try readPendingFolderTXTPosition(bookID: bookID) == pending ? .txtVerificationPending : .writeFailed
+            } catch { return .writeFailed }
+        }
+    }
+
+    /// Single reader owns the first-open verification. Compare the exact pending
+    /// record and require that no ordinary save created a local position meanwhile.
+    func commitVerifiedFolderTXTPosition(_ expected: FolderTXTPendingPosition, actualProof: FolderTXTPositionProof,
+                                         bookID: UUID, readerLease: ReaderLease, expectedGeneration: UInt64) -> FolderSyncPositionReceipt {
+        Self.positionWriteLock.withLock {
+            guard expected.proof == actualProof,
+                  actualProof.verifies(expected.item, assetSHA256: actualProof.identity.assetSHA256) else {
+                return .txtCoordinatesUnverified
+            }
+            let key = readerKey(for: bookID.uuidString)
+            guard readerLease.key == key, Self.activeReaders[key] == 1 else { return .activeReader }
+            guard readerLease.saveGeneration == expectedGeneration else { return .conflict }
+            do {
+                guard try readPendingFolderTXTPosition(bookID: bookID) == expected,
+                      try readFolderSyncItem(bookID: bookID) == nil else { return .conflict }
+                let result = restoreFolderSyncItemWhileLocked(expected.item, bookID: bookID,
+                    replaceExisting: false, allowSingleActiveReader: true, txtProof: actualProof)
+                if result == .applied {
+                    do { try FileManager.default.removeItem(at: pendingTXTURL(for: bookID)) }
+                    catch { AppLogger.cache("[FolderSync] verified TXT proposal cleanup failed", level: .error) }
+                }
+                return result
+            } catch { return .writeFailed }
+        }
+    }
+
+    /// Distinct outcomes for folder restore; unknown or differing content/position
+    /// is never silently reported as identical or overwritten by default.
+    func restoreFolderSyncItem(_ item: ReadingPositionSyncItem, bookID: UUID,
+                               replaceExisting: Bool = false) -> FolderSyncPositionReceipt {
+        Self.positionWriteLock.withLock {
+            restoreFolderSyncItemWhileLocked(item, bookID: bookID, replaceExisting: replaceExisting)
+        }
+    }
+
+    private func restoreFolderSyncItemWhileLocked(_ item: ReadingPositionSyncItem, bookID: UUID,
+                                                  replaceExisting: Bool,
+                                                  allowSingleActiveReader: Bool = false,
+                                                  txtProof: FolderTXTPositionProof? = nil) -> FolderSyncPositionReceipt {
+        guard item.bookId == bookID.uuidString, item.spineIndex >= 0, item.charOffset >= 0,
+              item.translationOffset.map({ $0 >= 0 }) ?? true else { return .writeFailed }
+        // The admitted local formats are not converted publications.
+        guard item.textVersion == nil, ConvertedTextVersions.shared.version(for: bookID.uuidString) == nil else {
+            return .incompatibleVersion
+        }
+        // Do not race a live reader or a previously captured, delayed save. That
+        // owner must finish before importing progress; otherwise a late save could
+        // overwrite a successfully read-back restoration without further user input.
+        let readerCount = Self.activeReaders[readerKey(for: bookID.uuidString)] ?? 0
+        guard readerCount == (allowSingleActiveReader ? 1 : 0) else { return .activeReader }
+        do {
+            let current = try readFolderSyncItem(bookID: bookID)
+            if let current {
+                guard current.textVersion == item.textVersion else { return .incompatibleVersion }
+                if current == item { return .alreadyMatching }
+                guard replaceExisting else { return .conflict }
+            }
+            let stored = StoredPosition(item.position, countsPictures: item.countsPictures, textVersion: item.textVersion,
+                                        folderTXTProof: txtProof)
+            let data = try JSONEncoder().encode(stored)
+            let url = fileURL(for: bookID.uuidString)
+            if current == nil {
+                // A new reader may create this file before the restore arrives.
+                // Exclusive publication from our private stage preserves that write.
+                let temp = baseURL.appendingPathComponent(".folder-sync-" + UUID().uuidString)
+                try data.write(to: temp, options: .withoutOverwriting)
+                defer { try? FileManager.default.removeItem(at: temp) }
+                do { try FileManager.default.linkItem(at: temp, to: url) }
+                catch {
+                    if let appeared = try readFolderSyncItem(bookID: bookID) {
+                        return appeared == item ? .alreadyMatching : .conflict
+                    }
+                    throw error
+                }
+            } else {
+                // Only the caller's explicit conflict-resolution choice may replace
+                // an existing position, and never across incompatible versions.
+                guard try readFolderSyncItem(bookID: bookID) == current else { return .conflict }
+                try data.write(to: url, options: .atomic)
+            }
+            return try readFolderSyncRecord(bookID: bookID) == FolderSyncPositionRecord(item: item, txtProof: txtProof)
+                ? .applied : .writeFailed
+        } catch {
+            return .writeFailed
+        }
+    }
+
     /// Writes the positions another device saved over this device's, as that device stamped
     /// them, and returns how many it wrote. One already saved here as it is, or one of a text
     /// version other than this device's saved position, is left: each version indexes its own
     /// text, and this device can read only its own.
     @discardableResult
     func applySyncItems(_ items: [ReadingPositionSyncItem]) -> Int {
+        Self.positionWriteLock.withLock { applySyncItemsWhileLocked(items) }
+    }
+
+    private func applySyncItemsWhileLocked(_ items: [ReadingPositionSyncItem]) -> Int {
         var written = 0
         for item in items {
             let url = fileURL(for: item.bookId)

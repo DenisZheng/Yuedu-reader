@@ -3103,6 +3103,38 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         return adopted.count
     }
 
+    /// Folder restore only adds a record; it never interprets absence in a
+    /// snapshot as deletion or overwrites a matching UUID on either shelf.
+    func insertFolderSyncBook(_ book: ReadingBook) async throws {
+        guard recordsLoadedCompletely, !metadataWritesBlocked, !readingRecordsWritesBlocked else {
+            throw MetadataFileUnwritable()
+        }
+        guard !recordIDs.contains(book.id), book.isInBookshelf else { throw RestoreConflict() }
+        records.insert(book, at: 0)
+        saveMetaImmediately()
+        try await verifyFolderSyncBookPersisted(id: book.id, filename: book.contentFilename)
+    }
+
+    /// The persist-queue barrier by itself only says a write was attempted.
+    /// A fresh shelf read must show the exact ID/path before reporting success.
+    /// On failure preserve the content and expose an error, not a success receipt.
+    func verifyFolderSyncBookPersisted(id: UUID, filename: String) async throws {
+        guard recordsLoadedCompletely, !metadataWritesBlocked, !readingRecordsWritesBlocked,
+              shelfRecord(id: id)?.contentFilename == filename else { throw MetadataFileUnwritable() }
+        flushPendingMetadataSave()
+        await Self.queuedWritesLanded()
+        let stored = try await Self.folderSyncShelfContains(id: id, filename: filename, at: metadataFileURL)
+        guard stored, shelfRecord(id: id)?.contentFilename == filename else {
+            throw MetadataFileUnwritable()
+        }
+    }
+
+    @concurrent
+    nonisolated private static func folderSyncShelfContains(id: UUID, filename: String, at url: URL) async throws -> Bool {
+        let books = try JSONDecoder().decode([ReadingBook].self, from: Data(contentsOf: url))
+        return books.contains { $0.id == id && $0.contentFilename == filename && $0.isInBookshelf }
+    }
+
     /// Writes on the calling (main) thread, behind every write already queued, so the files
     /// hold the merge when it returns. Only tests seed shelves with it: both cloud syncs use
     /// snapshot → worker encoding → revision-checked application (`applySyncSnapshot`).
