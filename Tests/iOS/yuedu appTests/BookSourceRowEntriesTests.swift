@@ -65,7 +65,12 @@ struct BookSourceRowEntriesTests {
         #expect(entries.count == 20)
         #expect(measured.reads == 1)
         #expect(!measured.readOnMain)
-        #expect(entries.compactMap { if case .item(let record, _, _) = $0 { record.contentKind } else { nil } } == Array(repeating: .audio, count: 20))
+        let kinds: [ContentKind] = entries.compactMap { entry in
+            if case .item(let record, _, _) = entry { return record.contentKind }
+            return nil
+        }
+        let expectedKinds = Array(repeating: ContentKind.audio, count: 20)
+        #expect(kinds == expectedKinds)
     }
 
     @Test("已保存页面也只读取一次，不发请求或改变条目身份")
