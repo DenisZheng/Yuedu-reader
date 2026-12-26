@@ -1,0 +1,44 @@
+name: Verify corrected source disclosure contract
+run-name: Source disclosure · 9da4da2 · ${{ github.sha }}
+'on':
+  push:
+    branches: [ci/source-disclosure-9da4da2]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'DenisZheng/Yuedu-reader' && github.ref == 'refs/heads/ci/source-disclosure-9da4da2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 9da4da26d31bb49385e4feac8ff3ad05c39a8086
+          persist-credentials: false
+      - name: Verify exact source, licensing and locale contracts
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9da4da26d31bb49385e4feac8ff3ad05c39a8086
+          test "$(git rev-parse HEAD^{tree})" = 2398221b9ecd68bd9124738418c2d47548427723
+          test -z "$(git status --porcelain)"
+          {
+            echo "Source SHA: $(git rev-parse HEAD)"
+            echo "Source tree: $(git rev-parse HEAD^{tree})"
+            echo "Workflow SHA: $GITHUB_SHA"
+            uname -a
+            ruby -v
+          } | tee "$RUNNER_TEMP/source-disclosure-receipt.log"
+          ruby scripts/tests/licensing_contract_test.rb 2>&1 | tee "$RUNNER_TEMP/source-disclosure-test.log"
+          ruby scripts/check_localizations.rb 2>&1 | tee "$RUNNER_TEMP/source-disclosure-localization.log"
+      - name: Upload exact verification receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: source-disclosure-9da4da2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/source-disclosure-*.log
+          if-no-files-found: warn
+          retention-days: 14
