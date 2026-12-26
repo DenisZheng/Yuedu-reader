@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import AVFoundation
 import SwiftSoup
+import WebKit
 import XCTest
 @testable import yuedu_app
 
@@ -70,6 +71,32 @@ private func requirePreflight(_ condition: Bool, _ message: String) throws {
         XCTFail(message)
         throw PreflightFailure.rejected
     }
+}
+
+/// Preserve the live-source guard's prior host-wide refusal even though the production
+/// mirror now accepts a URL and filters by request path, security and expiry.
+@MainActor
+private func s8WebKitCookiePreflightIsEmpty(for url: URL) async -> Bool {
+    guard url.scheme?.lowercased() == "https",
+          let rawHost = url.host?.lowercased(), !rawHost.isEmpty else { return false }
+    let dots = CharacterSet(charactersIn: ".")
+    let host = rawHost.trimmingCharacters(in: dots)
+    guard !host.isEmpty else { return false }
+    let snapshot: [HTTPCookie] = await withCheckedContinuation { continuation in
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+            continuation.resume(returning: cookies)
+        }
+    }
+    // Retain the old conservative domain substring gate plus canonical parent
+    // domains on any path. Never print or return cookie values.
+    if snapshot.contains(where: { cookie in
+        let rawDomain = cookie.domain.lowercased()
+        let domain = rawDomain.trimmingCharacters(in: dots)
+        return rawDomain.contains(rawHost) || domain.contains(host)
+            || (!domain.isEmpty && (host == domain || host.hasSuffix("." + domain)))
+    }) { return false }
+    // Also refuse pending cookies already visible to the production mirror.
+    return (await WebViewCookieMirror.shared.cookies(for: url)).isEmpty
 }
 
 /// 仅执行固定包中单独预审的来源；完整RSS流程最多两页列表加一篇正文，图片另限一张。
@@ -993,8 +1020,8 @@ final class S8RepresentativeSourceTests: XCTestCase {
             try requirePreflight(CookieStore.shared.get(url: url.absoluteString).isEmpty
                                  && (HTTPCookieStorage.shared.cookies(for: url) ?? []).isEmpty,
                                  "B122目标已有Cookie，停止无凭据审计")
-            let mirrored = await WebViewCookieMirror.shared.cookies(for: url.host ?? "")
-            try requirePreflight(mirrored.isEmpty, "B122目标已有网页Cookie，停止审计")
+            let noWebKitCookies = await s8WebKitCookiePreflightIsEmpty(for: url)
+            try requirePreflight(noWebKitCookies, "B122目标已有网页Cookie，停止审计")
             urls.append(url)
         }
         let (_, session, meter) = try makeFetcher(urls: urls.map(\.absoluteString), maximumRequests: 2)
@@ -1083,8 +1110,8 @@ final class S8RepresentativeSourceTests: XCTestCase {
         try requirePreflight(CookieStore.shared.get(url: raw).isEmpty
                              && (HTTPCookieStorage.shared.cookies(for: url) ?? []).isEmpty,
                              "此目标已有持久Cookie，拒绝实源请求")
-        let cookies = await WebViewCookieMirror.shared.cookies(for: parts.host ?? "")
-        try requirePreflight(cookies.isEmpty, "此目标已有WebKit Cookie，拒绝实源请求")
+        let noWebKitCookies = await s8WebKitCookiePreflightIsEmpty(for: url)
+        try requirePreflight(noWebKitCookies, "此目标已有WebKit Cookie，拒绝实源请求")
     }
 
     func testPreScreenedPublicTextBookSourceSearch() async throws {
@@ -1103,7 +1130,7 @@ final class S8RepresentativeSourceTests: XCTestCase {
         XCTAssertEqual(requestURL.method.uppercased(), "GET")
         XCTAssertNil(requestURL.body)
         let resolvedSearchURL = RuleEngine.resolveURL(requestURL.url, base: source.cleanedBookSourceURL)
-        guard let url = URL(string: resolvedSearchURL), let host = url.host else {
+        guard let url = URL(string: resolvedSearchURL), let host = url.host, !host.isEmpty else {
             XCTFail("已预审来源的搜索URL无法安全解析")
             return
         }
@@ -1115,8 +1142,8 @@ final class S8RepresentativeSourceTests: XCTestCase {
                              "此主机已有Legado持久Cookie，拒绝真实请求")
         try requirePreflight((HTTPCookieStorage.shared.cookies(for: url) ?? []).isEmpty,
                              "此主机已有URLSession Cookie，拒绝真实请求")
-        let mirroredCookies = await WebViewCookieMirror.shared.cookies(for: host)
-        try requirePreflight(mirroredCookies.isEmpty, "此主机已有WebKit Cookie，拒绝真实请求")
+        let noWebKitCookies = await s8WebKitCookiePreflightIsEmpty(for: url)
+        try requirePreflight(noWebKitCookies, "此主机已有WebKit Cookie，拒绝真实请求")
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
