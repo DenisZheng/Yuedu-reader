@@ -33,7 +33,8 @@ case "$YUEDU_WRAPPER_FIXTURE" in
 esac
 ''')
     fake.chmod(0o755)
-    sentinel = subprocess.Popen(["bash", "-c", "exec -a 'xcodebuild test unrelated-fixture' sleep 120"])
+    # Six wrapper calls can each take up to 40s. Keep the sentinel alive until cleanup.
+    sentinel = subprocess.Popen(["bash", "-c", "exec -a 'xcodebuild test unrelated-fixture' sleep 3600"])
     try:
         for case, expected in [("success", 0), ("failure", 1), ("missing", 1), ("timeout", 1), ("nonzero", 1), ("zero", 1)]:
             env = dict(os.environ, PATH=str(directory) + os.pathsep + os.environ["PATH"],
@@ -43,7 +44,8 @@ esac
                                      "-t", "1" if case == "timeout" else "30"],
                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=40)
             assert result.returncode == expected, (case, result.returncode, result.stdout)
-            assert sentinel.poll() is None, "Wrapper terminated another test process"
+            sentinel_status = sentinel.poll()
+            assert sentinel_status is None, f"Unrelated test process exited during {case} (status={sentinel_status})"
             print(f"PASS {case}: exit={expected}; unrelated process preserved")
     finally:
         sentinel.terminate()
