@@ -12,7 +12,8 @@ final class S8AudioClockDiagnosticsTests: XCTestCase {
         #endif
         try XCTSkipUnless(RSSPoCTestHost.isEnabled, "仅隔离宿主运行音频时钟诊断")
         let url = URL.temporaryDirectory.appendingPathComponent("S8PCM-" + UUID().uuidString + ".wav")
-        try await Task.detached(priority: .utility) { try Self.pcmData().write(to: url, options: .atomic) }.value
+        // Prepare the one-second fixture before starting the audio session or clock measurement.
+        try S8AudioClockDiagnosticsTests.pcmData().write(to: url, options: .atomic)
         defer { do { try FileManager.default.removeItem(at: url) } catch { XCTFail("清理本用例PCM文件失败") } }
         let timeline = AudioTestTimeline()
         let previous = try await Task.detached {

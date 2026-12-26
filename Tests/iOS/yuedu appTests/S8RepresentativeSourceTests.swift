@@ -974,7 +974,8 @@ final class S8RepresentativeSourceTests: XCTestCase {
 
     @MainActor
     func testPreScreenedPublicImageSourceRulesParseSyntheticMatchingDOM() async throws {
-        let source = try await Task.detached(priority: .utility) { try Self.reviewedImageSource() }.value
+        // Read and validate the fixed local fixture before starting any measurement or request.
+        let source = try S8RepresentativeSourceTests.reviewedImageSource()
         let html = """
         <!doctype html><html><body>
           <article class="content">
@@ -1002,7 +1003,8 @@ final class S8RepresentativeSourceTests: XCTestCase {
     @MainActor
     func testReviewedB122SearchResponseShapeAudit() async throws {
         await MainActor.run { _ = GlobalSettings.shared }
-        let source = try await Task.detached(priority: .utility) { try Self.reviewedImageSource() }.value
+        // Read and validate the fixed local fixture before starting any measurement or request.
+        let source = try S8RepresentativeSourceTests.reviewedImageSource()
         let checkWord = source.ruleSearch.checkKeyWord
         try requirePreflight(!checkWord.isEmpty && checkWord.count <= 32,
                              "B122源内检查词不符合预审范围")
