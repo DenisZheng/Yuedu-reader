@@ -82,7 +82,7 @@ enum TTSSourceJSONParserError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noSources:
-            return "No usable TTS sources were found in the JSON file"
+            return localized("檔案裡沒有可用的語音源")
         }
     }
 }
@@ -99,7 +99,9 @@ enum TTSSourceJSONParser {
         let parsedAt = Int64(Date().timeIntervalSince1970 * 1000)
         var seen = Set<String>()
         let sources = items.compactMap { dictionary -> ImportedTTSSource? in
-            guard let url = firstString(in: dictionary, keys: ["url", "ttsUrl", "sourceUrl"]),
+            // Not `sourceUrl`: that is a Legado RSS source's address, and reading it here took an
+            // RSS pack picked in 語音源設定 as 語音源 (FB-325). HttpTTS spells it `url`.
+            guard let url = firstString(in: dictionary, keys: ["url", "ttsUrl"]),
                   !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return nil
             }
@@ -767,7 +769,8 @@ final class CustomHTTPProvider: TTSAudioProvider {
         engine.sourceBridge.putLoginInfoHandler = { info in
             if let d = info.data(using: .utf8),
                let dict = try? JSONSerialization.jsonObject(with: d) as? [String: String] {
-                LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: dict)
+                let previous = LoginManager.shared.getLoginInfo(sourceUrl: sourceId)
+                LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: TTSLoginScript.keepingSourceValues(dict, from: previous))
             }
         }
         engine.sourceBridge.removeLoginInfoHandler = {
@@ -809,12 +812,14 @@ final class CustomHTTPProvider: TTSAudioProvider {
             LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: info)
         }
 
+        TTSLoginScript.moveEarlierSourceValues(sourceId: sourceId)
         engine.sourceBridge.getKeyValueHandler = { key in
-            LoginManager.shared.getLoginInfo(sourceUrl: sourceId)?[key]
+            LoginManager.shared.getLoginInfo(sourceUrl: sourceId)?[TTSLoginScript.sourceValueKey(key)]
         }
         engine.sourceBridge.putKeyValueHandler = { key, value in
             var info = LoginManager.shared.getLoginInfo(sourceUrl: sourceId) ?? [:]
-            info[key] = value
+            info[TTSLoginScript.sourceValueKey(key)] = value
+            info[TTSLoginScript.earlierValuesMovedKey] = "1"
             LoginManager.shared.storeLoginInfo(sourceUrl: sourceId, info: info)
         }
 

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// The one commit of 換源 for a book that already exists: rebinds it to `origin`, then carries
@@ -87,6 +88,7 @@ struct OnlineBookSourceSwitch {
         // Persisted before the caller reloads, so any restore path that re-reads the position
         // store already sees the mapped chapter.
         await positionStore.save(mapped, for: key)
+        store.readingPlaceWritten.send(bookId)
         return mapped
     }
 

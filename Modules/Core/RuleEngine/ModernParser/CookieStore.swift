@@ -25,9 +25,14 @@ final class CookieStore: Sendable {
     private let fileURL: URL
     private let persistenceLock = NSLock()
     /// How many times the file has been rewritten — read by tests to prove an unchanged
-    /// merge costs no disk write.
+    /// merge costs no disk write. persistenceLock serializes snapshots and saves.
     private let writeCount = OSAllocatedUnfairLock(initialState: 0)
     var persistedWriteCount: Int { writeCount.withLock { $0 } }
+
+    /// Held for every write of source cookies into `HTTPCookieStorage`, and for a whole
+    /// `removeCopies`: `deleteCookie` goes by name, domain and path, so one meant for an old value
+    /// would take a value written since.
+    private static let httpStorage = OSAllocatedUnfairLock()
 
     // MARK: - Init
 
@@ -107,10 +112,12 @@ final class CookieStore: Sendable {
         dispatchPrecondition(condition: .notOnQueue(.main))
         let mutation: @Sendable () -> Bool = {
             let now = Date()
-            for cookie in removed { HTTPCookieStorage.shared.deleteCookie(cookie) }
-            for cookie in incoming {
-                if let expires = cookie.expiresDate, expires <= now { HTTPCookieStorage.shared.deleteCookie(cookie) }
-                else { HTTPCookieStorage.shared.setCookie(cookie) }
+            Self.httpStorage.withLock {
+                for cookie in removed { HTTPCookieStorage.shared.deleteCookie(cookie) }
+                for cookie in incoming {
+                    if let expires = cookie.expiresDate, expires <= now { HTTPCookieStorage.shared.deleteCookie(cookie) }
+                    else { HTTPCookieStorage.shared.setCookie(cookie) }
+                }
             }
             return self.store.withLock { values -> Bool in
                 var changed = false
@@ -153,9 +160,7 @@ final class CookieStore: Sendable {
         for entry in entries {
             guard !entry.cookie.isEmpty, let cookieURL = URL(string: entry.url) else { continue }
             // Write to HTTPCookieStorage — always use makeCookies which splits by ;
-            makeCookies(entry.cookie, for: cookieURL).forEach {
-                HTTPCookieStorage.shared.setCookie($0)
-            }
+            Self.keep(makeCookies(entry.cookie, for: cookieURL))
             updates.append((canonicalDomain(for: entry.url), entry.cookie))
         }
         guard !updates.isEmpty else { return }
@@ -260,6 +265,55 @@ final class CookieStore: Sendable {
         save()
     }
 
+    /// The cookies saved for `host`, name → value.
+    func persistedCookies(host: String) -> [String: String] {
+        store.withLock { Self.cookiePairs($0[host.lowercased()]) }
+    }
+
+    /// Removes the cookies `matching` accepts from what this store wrote for `host`: the saved
+    /// entry, and the host-only copies in `HTTPCookieStorage`. A cookie a site set stays.
+    func removeCopies(host: String, matching: @Sendable (_ name: String, _ value: String) -> Bool) {
+        let host = host.lowercased()
+        Self.httpStorage.withLock {
+            for cookie in HTTPCookieStorage.shared.cookies ?? []
+            where cookie.domain.lowercased() == host && SourceWebLoginCookies.isStoreCopy(cookie)
+                && matching(cookie.name, cookie.value) {
+                HTTPCookieStorage.shared.deleteCookie(cookie)
+            }
+        }
+        let changed = store.withLock { store -> Bool in
+            let saved = Self.cookiePairs(store[host])
+            let kept = saved.filter { !matching($0.key, $0.value) }
+            guard kept.count < saved.count else { return false }
+            store[host] = kept.isEmpty ? nil : Self.cookieString(kept)
+            return true
+        }
+        if changed { save() }
+    }
+
+    /// Puts cookies that arrived from a browser into `HTTPCookieStorage`. Everything that writes
+    /// source cookies there comes through here or `keepResponseCookies`.
+    static func keep(_ cookies: [HTTPCookie]) {
+        httpStorage.withLock {
+            cookies.forEach { HTTPCookieStorage.shared.setCookie($0) }
+        }
+    }
+
+    /// Keeps the cookies a response from `url` set. The browser's older value of one goes with
+    /// them: requests take the browser's cookies first (`WebFetcher.buildRequest`).
+    static func keepResponseCookies(
+        _ cookies: [HTTPCookie], from url: URL, mainDocumentURL: URL?, in storage: HTTPCookieStorage,
+        mirrorToWebView: Bool = true
+    ) {
+        guard !cookies.isEmpty else { return }
+        httpStorage.withLock {
+            storage.setCookies(cookies, for: url, mainDocumentURL: mainDocumentURL)
+        }
+        if mirrorToWebView, storage === HTTPCookieStorage.shared {
+            WebViewCookieMirror.shared.renew(cookies, from: url)
+        }
+    }
+
     /// Wipes all persisted cookies and clears HTTPCookieStorage.
     func clearAll() {
         HTTPCookieStorage.shared.removeCookies(since: .distantPast)
@@ -282,6 +336,8 @@ final class CookieStore: Sendable {
         }
     }
 
+    /// One save at a time, each with the cookies as they are when its turn comes: a save that
+    /// read them earlier but wrote later would put the older ones back.
     private func save() {
         if Thread.isMainThread {
             Task.detached { [self] in
@@ -308,9 +364,7 @@ final class CookieStore: Sendable {
     private func replayIntoHTTPCookieStorage() {
         for (domain, cookieStr) in store.withLock({ $0 }) {
             let baseURL = URL(string: "https://\(domain)") ?? URL(string: "https://example.com")!
-            makeCookies(cookieStr, for: baseURL).forEach {
-                HTTPCookieStorage.shared.setCookie($0)
-            }
+            Self.keep(makeCookies(cookieStr, for: baseURL))
         }
     }
 

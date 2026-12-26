@@ -31,12 +31,15 @@ class ForkFeedbackRemovalTests(unittest.TestCase):
         self.assertIn("UNNotificationRequest(", source)
         self.assertIn("handleNotificationAction(", source)
 
-    def test_push_entitlement_is_removed_but_icloud_and_groups_remain(self):
+    def test_push_and_icloud_entitlements_are_removed_but_app_group_remains(self):
         with (ROOT / "Resources/Yuedu-Reader.entitlements").open("rb") as handle:
             entitlements = plistlib.load(handle)
         self.assertNotIn("aps-environment", entitlements)
-        self.assertTrue(entitlements["com.apple.developer.icloud-container-identifiers"])
-        self.assertTrue(entitlements["com.apple.security.application-groups"])
+        # ADR-0006 supersedes the earlier policy of retaining CloudKit access.
+        self.assertNotIn("com.apple.developer.icloud-container-identifiers", entitlements)
+        self.assertNotIn("com.apple.developer.icloud-services", entitlements)
+        self.assertEqual(entitlements["com.apple.security.application-groups"],
+                         ["group.dev.denis.readerfork.dev"])
 
     def test_diagnostics_is_reachable_with_only_local_export(self):
         settings = (ROOT / "Modules/Features/Settings/ProfileView.swift").read_text()

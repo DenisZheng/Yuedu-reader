@@ -1,0 +1,177 @@
+name: Selected upstream regression
+run-name: Selected upstream · ${{ github.sha }}
+
+'on':
+  push:
+    branches: [feat/upstream-selected-fixes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reader-fork-upstream-selected-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/feat/upstream-selected-fixes'
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROJECT: Yuedu-Reader.xcodeproj
+      SCHEME: Reader-Fork-Dev
+
+    steps:
+      - name: Checkout selected branch or tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check selected toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          developer = run('xcode-select', '-p')
+          os.environ['DEVELOPER_DIR'] = developer
+          xcode = run('xcodebuild', '-version')
+          swift = run('xcrun', 'swiftc', '--version')
+          sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-version')
+          print(xcode, swift, 'iPhoneOS SDK: ' + sdk, sep='\n')
+          compiler = re.search(r'Swift version (\d+)\.(\d+)', swift)
+          sdk_version = tuple(map(int, sdk.split('.')[:2]))
+          if not compiler or tuple(map(int, compiler.groups())) < (6, 2):
+              raise SystemExit('本地Swift包要求Swift 6.2+；请使用兼容的Xcode，不自动下载/升级工具链。')
+          if sdk_version < (26, 0) or sdk_version == (27, 0):
+              raise SystemExit('需要26.x稳定SDK或27.1+；27.0 SDK缺少当前新API分支的ReservedRegion。')
+          build = re.search(r'Build version ([A-Za-z0-9]+)', xcode)
+          if not build:
+              raise SystemExit('无法识别Xcode build version')
+          with open(os.environ['GITHUB_ENV'], 'a') as file:
+              file.write('DEVELOPER_DIR=' + developer + '\n')
+              for key, directory in [('SOURCE_PACKAGES', 'ReaderForkSourcePackages'), ('ARCHIVE', 'ReaderFork.xcarchive'), ('IPA_OUTPUT', 'ReaderForkIPA')]:
+                  file.write(key + '=' + os.path.join(os.environ['RUNNER_TEMP'], directory) + '\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as file:
+              file.write('build=' + build.group(1) + '\n')
+          PY
+
+      - name: Check workflow and packaging contracts
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin f03732baa3274abe318e0ffc01640e7b9e496d4b
+          git diff --exit-code FETCH_HEAD HEAD -- Info.plist Yuedu-Reader.xcodeproj/project.pbxproj Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved Resources/Yuedu-Reader.entitlements Widget/Yuedu-Reader-Widget.entitlements ShareExtension/Yuedu-Reader-ShareExtension.entitlements .github/workflows/build-ios.yml
+          python3 -B -m unittest discover -s scripts/tests -p 'test_*ipa*.py'
+          python3 -B -m unittest discover -s scripts/tests -p 'test_fork_configuration.py'
+
+      - name: Cache SwiftPM dependencies only
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.SOURCE_PACKAGES }}
+          key: reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/**/Package.swift', 'Yuedu-Reader.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-
+
+      - name: Resolve locked dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-resolve.log"
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Check localization
+        run: scripts/check_localizations.rb
+
+      - name: Selected upstream unit and integration regressions
+        run: |
+          set -euo pipefail
+          export YUEDU_SCHEME="$SCHEME"
+          export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+          python3 -I scripts/module_library_fixture.py > "$RUNNER_TEMP/module-fixture.log" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18766/uitest-module.json > /dev/null; then break; fi
+            kill -0 "$fixture_pid"
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:18766/uitest-module.json > /dev/null
+          kill -0 "$fixture_pid"
+          bash scripts/xctest.sh -t 3600 -l "$RUNNER_TEMP/upstream-tests.log" -- \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -only-testing:'yuedu appTests/BrowserPageTextCleanupTests' \
+            -only-testing:'yuedu appTests/CacheManagementServiceTests' \
+            -only-testing:'yuedu appTests/FixedPagePrefetchDirectionTests' \
+            -only-testing:'yuedu appTests/FixedPageWebtoonImageContinuityTests' \
+            -only-testing:'yuedu appTests/TTSCoordinatorTests' \
+            -only-testing:'yuedu appTests/TTSSourceImportTests' \
+            -only-testing:'yuedu appTests/ThemeColorReactivityTests' \
+            -only-testing:'yuedu appTests/WebPageImporterTests' \
+            -only-testing:'yuedu appTests/MetadataFillOrderTests' \
+            -only-testing:'yuedu appTests/BookSourceManagementModelTests' \
+            -only-testing:'yuedu appTests/PrivateSourcePrivacyTests' \
+            -only-testing:'yuedu appTests/RSSCookieAuthorizationTests' \
+            -only-testing:'yuedu appTests/RSSLoginServiceTests' \
+            -only-testing:'yuedu appTests/CookieStorePersistenceWriteTests' \
+            -only-testing:'yuedu appTests/BookCustomVariableTests' \
+            -only-testing:'yuedu appTests/ChangeSourceTOCResolutionTests' \
+            -only-testing:'yuedu appTests/SourceWebLoginCookiesTests' \
+            -only-testing:'yuedu appTests/SourceKeyValueStoreTests' \
+            -only-testing:'yuedu appTests/TTSLoginScriptTests' \
+            -only-testing:'yuedu appTests/BookDetailRefreshTests' \
+            -only-testing:'yuedu appTests/BookOriginSearchServiceTests' \
+            -only-testing:'yuedu appTests/BookTXTExportTests' \
+            -only-testing:'yuedu appTests/ShelfUnreadChaptersTests' \
+            -only-testing:'yuedu appTests/ShelfShareableFilesTests' \
+            -only-testing:'yuedu appTests/ReadingStatsStoreTests' \
+            -only-testing:'yuedu appTests/SourceCookieJarTests' \
+            -only-testing:'yuedu appTests/SourceVariableOverlayTests' \
+            -only-testing:'yuedu appTests/WebFetcherPersistedCookieTests' \
+            -only-testing:'yuedu appTests/DiscoverFilterTests' \
+            -only-testing:'yuedu appTests/SourceVariableRuntimeStateTests' \
+            -only-testing:'yuedu appTests/AggregateSearchSmokeTests/discoverFiltersPreserveSourceSettings' \
+            -only-testing:'yuedu appTests/FixedPageLongImageTests' \
+            -only-testing:'yuedu appTests/CacheAutoCleanupTests' \
+            -only-testing:'yuedu appTests/CoverImagePipelineTests' \
+            -only-testing:'yuedu appTests/RSSRuntimeIntegrationTests' \
+            -only-testing:'yuedu appTests/RSSSharedBridgeTests' \
+            -only-testing:'yuedu appTests/RSSWebRequestTests' \
+            -only-testing:'yuedu appTests/RSSWebInvalidationTests' \
+            -only-testing:'yuedu appTests/RSSWebNavigationTests' \
+            -only-testing:'yuedu appTests/RSSMediaResourceSessionTests' \
+            -only-testing:'yuedu appTests/RSSWebDAVBackupTests' \
+            -only-testing:'yuedu appTests/RSSNativeWebFlowTests' \
+            -only-testing:'yuedu appTests/AuthAndICloudConfigurationTests' \
+            -only-testing:'yuedu appUITests/SearchSourceScopeSheetUITests/testConfirmStaysWhileSearchingSources' \
+            -only-testing:'yuedu appUITests/ModuleLibraryUITests/testModuleInMetadataFillSources' \
+            -resultBundlePath "$RUNNER_TEMP/upstream-regression.xcresult" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM=
+          for suite in 'Browser page text cleanup' 'Fixed page prefetch direction' 'Fixed page webtoon image continuity' 'TTS source import' 'Theme colour reactivity' 'Web page importer' "A web login saves only its source's cookies" 'Source key/value store' 'TTS source login scripts' 'Book detail refresh' 'Book origin search (characterization)' 'Book TXT export' 'Shelf unread chapters' 'Shelf shareable files' 'Source variable overlay' 'RSS cookie authorization' 'RSS owned login service' 'S4 RSS runtime integration' 'RSS shared bridge context' 'RSS web request contract' 'RSS live web invalidation' 'RSS web navigation and actions' 'RSS player resource security and bounded HTTP' 'S3 RSS WebDAV transport' 'RSS native web destinations'; do
+            grep -F "Suite \"$suite\" passed" "$RUNNER_TEMP/upstream-tests.log"
+          done
+          grep -E 'Test Case.*testConfirmStaysWhileSearchingSources.*passed' "$RUNNER_TEMP/upstream-tests.log"
+          grep -E 'Test Case.*testModuleInMetadataFillSources.*passed' "$RUNNER_TEMP/upstream-tests.log"
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: selected-upstream-test-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/upstream-tests.log
+            ${{ runner.temp }}/readerfork-resolve.log
+            ${{ runner.temp }}/module-fixture.log
+            ${{ runner.temp }}/upstream-regression.xcresult
+          if-no-files-found: warn
+          retention-days: 14
