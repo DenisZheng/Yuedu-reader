@@ -24,7 +24,7 @@ enum FolderSyncContentReceipt: String, Sendable, Equatable {
 }
 
 enum FolderSyncPositionReceipt: String, Sendable, Equatable {
-    case none, applied, alreadyMatching, conflict, incompatibleVersion, writeFailed
+    case none, applied, alreadyMatching, conflict, incompatibleVersion, txtCoordinatesUnverified, activeReader, writeFailed
 }
 
 struct FolderSyncRestoreResult: Sendable, Equatable {
@@ -203,6 +203,13 @@ enum FolderSyncLibraryAdapter {
     private static func restorePosition(_ book: FolderSyncBook, store: JSONFileReadingPositionStore,
                                         replacePosition: Bool) -> FolderSyncPositionReceipt {
         guard let item = book.position else { return .none }
+        // TXT numeric positions index a *particular* published chapter map. Matching
+        // source bytes, UUID, or even today's rule set cannot prove which map was
+        // used when this unstamped V1 position was saved. A freshly imported TXT
+        // with a position but no corresponding cached index cannot open at all.
+        // Keep the snapshot's legacy position intact, but never create or replace
+        // the destination TXT position file until we can verify its source identity.
+        guard book.suffix != "txt" else { return .txtCoordinatesUnverified }
         return store.restoreFolderSyncItem(item, bookID: book.id, replaceExisting: replacePosition)
     }
 

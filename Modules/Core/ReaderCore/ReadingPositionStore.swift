@@ -20,6 +20,17 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     // All instances target the same per-book files. Serialize the short write
     // critical section so a confirmed folder replacement cannot race reader saves.
     private static let positionWriteLock = NSLock()
+    // Same-process active reader ownership, including a closing reader's queued save.
+    // Keyed by the actual position path (not only UUID): fixture/device stores can
+    // hold separate position folders. All accesses take the existing write lock.
+    private nonisolated(unsafe) static var activeReaders: [String: Int] = [:]
+
+    final class ReaderLease: Sendable {
+        fileprivate let key: String
+        fileprivate init(key: String) { self.key = key }
+        deinit { JSONFileReadingPositionStore.releaseReaderLease(key) }
+    }
+
     private let baseURL: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -30,6 +41,25 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
 
     private func fileURL(for bookId: String) -> URL {
         baseURL.appendingPathComponent("\(bookId).json")
+    }
+
+    private func readerKey(for bookId: String) -> String {
+        fileURL(for: bookId).standardizedFileURL.path
+    }
+
+    func retainReaderLease(for bookId: String) -> ReaderLease {
+        let key = readerKey(for: bookId)
+        Self.positionWriteLock.withLock {
+            Self.activeReaders[key, default: 0] += 1
+        }
+        return ReaderLease(key: key)
+    }
+
+    private static func releaseReaderLease(_ key: String) {
+        positionWriteLock.withLock {
+            if let count = activeReaders[key], count > 1 { activeReaders[key] = count - 1 }
+            else { activeReaders.removeValue(forKey: key) }
+        }
     }
 
     func save(_ position: CoreTextReadingPosition, for bookId: String) async {
@@ -183,6 +213,10 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
         guard item.textVersion == nil, ConvertedTextVersions.shared.version(for: bookID.uuidString) == nil else {
             return .incompatibleVersion
         }
+        // Do not race a live reader or a previously captured, delayed save. That
+        // owner must finish before importing progress; otherwise a late save could
+        // overwrite a successfully read-back restoration without further user input.
+        guard Self.activeReaders[readerKey(for: bookID.uuidString)] == nil else { return .activeReader }
         do {
             let current = try readFolderSyncItem(bookID: bookID)
             if let current {

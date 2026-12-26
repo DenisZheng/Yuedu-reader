@@ -4916,7 +4916,7 @@
 "選擇前 %d 本" = "Select First %d Books";
 "匯出書籍快照" = "Export Book Snapshot";
 "手動匯出" = "Manual Export";
-"僅匯出所選本機 TXT、EPUB 原檔、基本書目與閱讀進度，每次最多 2 GiB。登入資料、書源和 RSS 不包含在內；檔案未另外加密。" = "Export only selected local TXT and EPUB originals, basic metadata and reading positions, up to 2 GiB at a time. Login data, book sources and RSS are excluded; the files have no additional encryption.";
+"匯出所選本機 TXT、EPUB 原檔、基本書目及閱讀進度，每次最多 2 GiB；TXT 進度暫不支援還原。登入資料、書源和 RSS 不包含在內，檔案未另外加密。" = "Exports selected local TXT and EPUB files, basic metadata and reading positions, up to 2 GiB per snapshot; TXT position restoration is not yet supported. Login data, sources and RSS are excluded; files are not separately encrypted.";
 "目前沒有可用快照" = "No Snapshots Available";
 "尚未確認可用快照" = "Snapshots Not Yet Verified";
 "快照與還原" = "Snapshots & Restore";
@@ -4925,7 +4925,7 @@
 "還原所選快照？" = "Restore Selected Snapshot?";
 "還原並保留本機進度" = "Restore, Keep Local Progress";
 "以快照進度取代本機進度" = "Replace Local Progress with Snapshot";
-"兩種方式都新增缺少的書籍，且不覆蓋本機正文。只有明確選擇取代時，才會覆蓋內容一致且版本相容的本機閱讀進度。" = "Both options add missing books without overwriting local book files. Local reading positions are replaced only when you choose replacement and the content and version match.";
+"兩種方式都新增缺少的書籍，且不覆蓋本機正文。取代只適用於相容且未開啟的 EPUB 閱讀進度；TXT 進度保留在快照中，暫不寫入本機。" = "Both options add missing books without replacing local book text. Replacement applies only to compatible EPUB positions for closed books; TXT positions remain in the snapshot and are not restored locally yet.";
 "還原結果" = "Restore Results";
 "還原失敗，請檢查後重試" = "Restore Failed — Check and Retry";
 "尚未讀取資料夾" = "Folder Not Yet Read";
@@ -4952,3 +4952,7 @@
 "停止等待這筆快照？" = "Stop waiting for this snapshot?";
 "停止等待快照" = "Stop Waiting for Snapshot";
 "僅在確認已改選新的專用資料夾時停止等待；原快照仍可能存在，若重新在同一資料夾匯出可能產生重複快照。" = "Continue only if you have chosen a new dedicated folder. The original snapshot may still exist; exporting again to the same folder could create a duplicate.";
+
+// Folder sync coordinate and active-reader safety
+"進度：TXT 章節定位無法驗證，保留快照及本機進度" = "Progress: TXT chapter coordinates cannot be verified; snapshot and local position kept";
+"進度：書籍仍在閱讀或儲存進度，請關閉後重試" = "Progress: Book is still open or saving; close it and retry";

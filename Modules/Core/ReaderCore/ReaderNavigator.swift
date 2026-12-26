@@ -66,6 +66,7 @@ final class ReaderNavigator: ObservableObject {
     @Published private(set) var sessionStore: ReaderSessionStore
 
     private let positionStore: (any ReadingPositionStore)?
+    private let readerLease: JSONFileReadingPositionStore.ReaderLease?
     private let bookId: String
     private var saveTask: Task<Void, Never>?
     private let debounceInterval: UInt64 = 300_000_000
@@ -82,6 +83,7 @@ final class ReaderNavigator: ObservableObject {
     ) {
         self.sessionStore = ReaderSessionStore(initialState: initialState)
         self.positionStore = positionStore
+        self.readerLease = (positionStore as? JSONFileReadingPositionStore)?.retainReaderLease(for: bookId)
         self.bookId = bookId
     }
 
@@ -255,6 +257,8 @@ final class ReaderNavigator: ObservableObject {
     func flush() async {
         saveTask?.cancel()
         guard let positionStore else { return }
+        let lease = readerLease
+        defer { withExtendedLifetime(lease) {} }
         await positionStore.save(state.location.coreTextPosition, for: bookId)
         await positionStore.flush(for: bookId)
     }
@@ -287,7 +291,11 @@ final class ReaderNavigator: ObservableObject {
         saveTask?.cancel()
         let bookId = bookId
         let position = location.coreTextPosition
+        let lease = readerLease
         saveTask = Task {
+            // The task can outlive the navigator after closing the reader. Keep its
+            // lease until even a cancelled/in-flight save has fully completed.
+            defer { withExtendedLifetime(lease) {} }
             // convention-allow: timing-wait debounce: coalesces position saves while the reader moves
             try? await Task.sleep(nanoseconds: debounceInterval)
             guard !Task.isCancelled else { return }
