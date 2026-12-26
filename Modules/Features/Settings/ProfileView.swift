@@ -349,6 +349,18 @@ private struct AboutSupportView: View {
             .interfaceSectionSurface()
 
             Section {
+                if let url = URL(string: "https://github.com/DenisZheng/Yuedu-reader/releases") {
+                    Link(destination: url) {
+                        SettingsRowLabel(localized("原始碼與開源授權"), systemImage: "chevron.left.forwardslash.chevron.right", role: .action)
+                    }
+                }
+            } footer: {
+                Text(localized("取得本版本對應原始碼與 MPL-2.0 授權"))
+                    .dsSectionFooter()
+            }
+            .interfaceSectionSurface()
+
+            Section {
                 if let url = URL(string: "https://github.com/CHANG-JUI-LIN/Yuedu-reader") {
                     Link(destination: url) {
                         SettingsRowLabel(localized("上游專案與授權"), systemImage: "chevron.left.forwardslash.chevron.right", role: .action)
