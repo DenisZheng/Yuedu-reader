@@ -388,6 +388,8 @@ struct ReaderView: View {
     @State private var isApplyingCoreTextRestore = false
     @State var isLoadingPipeline = false
     @State var txtIndexReady = false
+    @State var txtFolderWitness: FolderTXTIndexWitness?
+    @State var txtFolderEngineID: ObjectIdentifier?
     @State var showTXTIndexFailure = false
     /// Set when a local EPUB fails to open; cleared when the next load starts.
     @State var bookOpenFailure: BookOpenFailure?
@@ -1164,13 +1166,14 @@ struct ReaderView: View {
     func scheduleCoreTextPageChanged(
         _ newPage: Int,
         engine: any PageRenderingProvider,
-        visiblePosition: CoreTextReadingPosition? = nil
+        visiblePosition: CoreTextReadingPosition? = nil,
+        visibleSourceText: String? = nil
     ) {
         DispatchQueue.main.async {
             // Every settled page, turned by hand, by 朗讀 or by 自動翻頁: timed, so a stall
             // during one names it.
             SourcePerfTrace.span("reader.page.changed", "page=\(newPage)", thresholdMs: 5) {
-                handleCoreTextPageChanged(newPage, engine: engine, visiblePosition: visiblePosition)
+                handleCoreTextPageChanged(newPage, engine: engine, visiblePosition: visiblePosition, visibleSourceText: visibleSourceText)
             }
         }
     }
@@ -1178,7 +1181,8 @@ struct ReaderView: View {
     func handleCoreTextPageChanged(
         _ newPage: Int,
         engine: any PageRenderingProvider,
-        visiblePosition: CoreTextReadingPosition? = nil
+        visiblePosition: CoreTextReadingPosition? = nil,
+        visibleSourceText: String? = nil
     ) {
         guard ReaderProgressSyncPolicy.canPublishIndexPosition(
             isTXT: book?.resolvedPipelineKind == .txt, indexReady: txtIndexReady
@@ -1299,12 +1303,21 @@ struct ReaderView: View {
 
         epubRenderer.updateCurrentPosition(globalPage: newPage, engine: engine)
 
+        let evidence: FolderTXTSaveEvidence?
+        if let witness = txtFolderWitness, txtFolderEngineID == ObjectIdentifier(engine),
+           epubRenderer.engine === engine,
+           settledPosition.translationOffset == nil,
+           let rendered = visibleSourceText {
+            evidence = FolderTXTSaveEvidence(witness: witness, renderedText: rendered)
+        } else {
+            evidence = nil
+        }
         readerSessionCoordinator?.send(.settlePage(
             position: settledPosition,
             pageIndex: newPage,
             totalPages: engine.totalPages,
             persist: true
-        ))
+        ), folderTXTEvidence: evidence)
     }
 
     /// EPUB font asset directory (Documents/{uuid}_epub_assets/).
@@ -1780,6 +1793,7 @@ struct ReaderView: View {
             autoReader.onProgressChanged = nil
             pageBars.releaseContent()
             renderer.pageBarsProvider = nil
+            renderer.advanceTXTLoadGeneration()
             // 全屏播放器只是暂时覆盖阅读器；仅真正移除阅读器时释放内嵌媒体。
             // 在 onDisappear 销毁源网页会让返回重新加载 autoplay，再次弹出播放器。
             EPUBVideoPlaybackManager.shared.stopAll()
@@ -2009,6 +2023,12 @@ struct ReaderView: View {
                     onPageChanged: { newPage, visiblePosition in
                         scheduleCoreTextPageChanged(newPage, engine: ctEngine, visiblePosition: visiblePosition)
                     },
+                    onPageChangedWithVisibleSource: book?.resolvedPipelineKind == .txt ? { newPage, visiblePosition, text in
+                        // This arrives on the settled controller's main-queue pass.
+                        // Avoid a second hop after its source/revision check.
+                        handleCoreTextPageChanged(newPage, engine: ctEngine, visiblePosition: visiblePosition,
+                                                  visibleSourceText: text)
+                    } : nil,
                     onTapZone: handleTouchAction,
                     onUserPageTurnBegan: { hideReaderChromeForPageTurn() },
                     onSwipeUpExit: { closeReader() },

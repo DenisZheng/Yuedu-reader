@@ -2548,6 +2548,13 @@ final class CoreTextPageViewController: UIViewController, ReaderBookmarkRibbonHo
     private let pageView = CoreTextPageView()
     private(set) var globalPageIndex: Int = 0
     private(set) var coreTextReadingPosition: CoreTextReadingPosition?
+    var folderProofEngineID: ObjectIdentifier?
+    var folderProofRenderedText: String? {
+        // The actual page's retained immutable layout, not today's engine
+        // cache (which can already have another text transformation installed).
+        guard let layout = currentLayout, !layout.isPartial else { return nil }
+        return layout.sourceText
+    }
     /// Composite engines have their own page sequence. Rebase presentation
     /// identity only; the displayed local page and source position stay intact.
     func rebaseGlobalPageIndex(to index: Int) { globalPageIndex = index }

@@ -11,7 +11,11 @@ final class EPUBPageRenderer: ObservableObject {
     // MARK: - CoreText engine
 
     private(set) var engine: (any PageRenderingProvider)? {
-        didSet { bindPageBarsToEngine() }
+        didSet {
+            // Retire the prior TXT proposal even if a replacement reuses this renderer.
+            cancelPendingTXTReadyAction()
+            bindPageBarsToEngine()
+        }
     }
 
     /// The reader owns this before an asynchronous EPUB open creates its engine.
@@ -485,6 +489,31 @@ final class EPUBPageRenderer: ObservableObject {
     private var lastViewportSize: CGSize = .zero
     /// bookId waiting for a valid viewport size before CoreTextPageEngine.start() can run.
     private var pendingStartBookId: String?
+    typealias TXTBeforeReadyAction = @MainActor (any PageRenderingProvider, UUID) async -> Void
+    private var pendingTXTReadyAction: (ObjectIdentifier, UUID, TXTBeforeReadyAction)?
+    private(set) var txtReadyGeneration = UUID()
+    // A TXT preparation can await migration before it creates its final engine;
+    // the ready token alone cannot retire that earlier stage.
+    private(set) var txtLoadGeneration = UUID()
+
+    @discardableResult
+    func advanceTXTLoadGeneration() -> UUID {
+        txtLoadGeneration = UUID()
+        cancelPendingTXTReadyAction()
+        return txtLoadGeneration
+    }
+
+    func cancelPendingTXTReadyAction() {
+        // An already-running callback can resume after teardown while narration
+        // keeps the same book and engine alive. Nilling a deferred callback alone
+        // would not stop it from committing a now-retired proposal.
+        txtReadyGeneration = UUID()
+        pendingTXTReadyAction = nil
+    }
+
+    func isCurrentTXTReadyAction(_ generation: UUID, engine: any PageRenderingProvider) -> Bool {
+        txtReadyGeneration == generation && self.engine === engine
+    }
 
     private func logProgress(_ message: String) {
         let line = "[ProgressTrace][EPUBPageRenderer] \(message)"
@@ -643,8 +672,10 @@ final class EPUBPageRenderer: ObservableObject {
         attributedBuilder: any AttributedStringBuilding,
         bookIdentifier: String,
         renderSize: CGSize,
-        settings: ReaderRenderSettings
+        settings: ReaderRenderSettings,
+        beforeReady: TXTBeforeReadyAction? = nil
     ) {
+        cancelPendingTXTReadyAction()
         mediaOverlaysByChapter = [:]
         fixedLayoutViewport = nil
         fixedLayoutSpread = .auto
@@ -679,6 +710,7 @@ final class EPUBPageRenderer: ObservableObject {
         isCoreTextReady = false
 
         let effectiveSize = renderSize.width > 0 ? renderSize : lastViewportSize
+        let readyGeneration = txtReadyGeneration
 
         if effectiveSize.width > 0 {
             // The scroll engine can build a chapter before the page engine's start tells the
@@ -689,6 +721,11 @@ final class EPUBPageRenderer: ObservableObject {
             Task {
                 await newEngine.start(renderSize: effectiveSize, bookId: bookIdentifier)
                 guard self.engine === newEngine else { return }
+                if let beforeReady {
+                    guard self.isCurrentTXTReadyAction(readyGeneration, engine: newEngine) else { return }
+                    await beforeReady(newEngine, readyGeneration)
+                    guard self.isCurrentTXTReadyAction(readyGeneration, engine: newEngine) else { return }
+                }
                 self.isCoreTextReady = true
                 self.logProgress(
                     "loadTXT ready bookId=\(bookIdentifier) totalPages=\(newEngine.totalPages) elapsedMs=\(self.elapsedMs(since: startUptime))"
@@ -696,6 +733,11 @@ final class EPUBPageRenderer: ObservableObject {
             }
         } else {
             pendingStartBookId = bookIdentifier
+            // Retain this exact callback only until the same engine receives its
+            // first real viewport. Superseded engine callbacks are never used.
+            if let beforeReady {
+                pendingTXTReadyAction = (ObjectIdentifier(newEngine), readyGeneration, beforeReady)
+            }
             logProgress("loadTXT deferred bookId=\(bookIdentifier) reason=invalidRenderSize size=\(renderSize)")
         }
     }
@@ -809,10 +851,20 @@ final class EPUBPageRenderer: ObservableObject {
         (contentBuilder as? RenderSizeAwareAttributedStringBuilding)?.updateRenderSize(size)
         guard let bookId = pendingStartBookId, let eng = engine else { return }
         pendingStartBookId = nil
+        let action: (UUID, TXTBeforeReadyAction)? = pendingTXTReadyAction.flatMap { candidate in
+            candidate.0 == ObjectIdentifier(eng) ? (candidate.1, candidate.2) : nil
+        }
+        pendingTXTReadyAction = nil
         let startUptime = ProcessInfo.processInfo.systemUptime
         logProgress("notifyViewportSize start deferred bookId=\(bookId) size=\(size)")
         Task {
             await eng.start(renderSize: size, bookId: bookId)
+            guard self.engine === eng else { return }
+            if let (generation, callback) = action {
+                guard self.isCurrentTXTReadyAction(generation, engine: eng) else { return }
+                await callback(eng, generation)
+                guard self.isCurrentTXTReadyAction(generation, engine: eng) else { return }
+            }
             self.isCoreTextReady = true
             self.logProgress(
                 "notifyViewportSize ready deferred bookId=\(bookId) totalPages=\(eng.totalPages) elapsedMs=\(self.elapsedMs(since: startUptime))"

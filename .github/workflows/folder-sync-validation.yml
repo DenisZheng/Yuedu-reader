@@ -91,7 +91,35 @@ jobs:
           set -euo pipefail
           export YUEDU_SCHEME="$SCHEME"
           export YUEDU_DEST="$(bash scripts/sim.sh dest)"
-          bash scripts/xctest.sh -t 2400 -l "$RUNNER_TEMP/folder-sync-tests.log" -- \
+          # The helper can discover another Xcode internally. Validate its returned
+          # iPhone UDID against the accepted DEVELOPER_DIR before spending a test slot.
+          xcodebuild -showdestinations -project "$PROJECT" -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$RUNNER_TEMP/folder-sync-destinations.log"
+          python3 - <<'PYDEST'
+          import os, re
+          from pathlib import Path
+          dest = os.environ["YUEDU_DEST"]
+          match = re.fullmatch(r"id=([0-9a-fA-F-]{36})", dest)
+          if not match:
+              raise SystemExit("Invalid selected simulator: " + dest)
+          available = False
+          for line in (Path(os.environ["RUNNER_TEMP"]) / "folder-sync-destinations.log").read_text().splitlines():
+              if "Available destinations for" in line:
+                  available = True
+              elif "Ineligible destinations for" in line or "Unavailable destinations for" in line:
+                  available = False
+              if available and re.search(r"\bplatform:\s*iOS Simulator\s*,", line):
+                  identifier = re.search(r"\bid:\s*([0-9a-fA-F-]{36})\b", line)
+                  if identifier and identifier.group(1).upper() == match.group(1).upper():
+                      print("Validated simulator with selected Xcode:", dest, os.environ["DEVELOPER_DIR"])
+                      break
+          else:
+              raise SystemExit("Simulator not listed by verified Xcode: " + dest)
+          PYDEST
+          bash scripts/xctest.sh -t 3600 -l "$RUNNER_TEMP/folder-sync-tests.log" -- \
+            -resultBundlePath "$RUNNER_TEMP/folder-sync-regression.xcresult" \
             -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
             -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -only-testing:'yuedu appTests/FolderSyncTransportTests' \
@@ -99,8 +127,13 @@ jobs:
             -only-testing:'yuedu appTests/ReadingPositionSyncTests' \
             -only-testing:'yuedu appTests/AuthAndICloudConfigurationTests' \
             -only-testing:'yuedu appTests/WebDAVVersionedBackupTests' \
+            -only-testing:'yuedu appTests/TXTChapterRuleTests' \
+            -only-testing:'yuedu appTests/TXTLocationMigrationTests' \
+            -only-testing:'yuedu appTests/TXTReaderIndexMigrationTests' \
+            -only-testing:'yuedu appTests/ReaderPresentationContractTests' \
+            -only-testing:'yuedu appTests/ReaderContinuousProgressTests' \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM=
-          for suite in 'Independent Files folder transport' 'Folder sync local library' 'Reading position sync' 'Fork 本地身份与 iCloud 配置' 'S7 WebDAV versioned backup'; do
+          for suite in 'Independent Files folder transport' 'Folder sync local library' 'Reading position sync' 'Fork 本地身份与 iCloud 配置' 'S7 WebDAV versioned backup' 'TXTChapterRuleTests' 'TXTLocationMigrationTests' 'TXTReaderIndexMigrationTests' 'ReaderPresentationContractTests' 'ReaderContinuousProgressTests'; do
             grep -F "Suite \"$suite\" passed" "$RUNNER_TEMP/folder-sync-tests.log"
           done
           git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
@@ -110,7 +143,11 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: folder-sync-test-receipts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/folder-sync-tests.log
+          path: |
+            ${{ runner.temp }}/folder-sync-tests.log
+            ${{ runner.temp }}/folder-sync-destinations.log
+            ${{ runner.temp }}/folder-sync-regression.xcresult
+            ${{ runner.temp }}/readerfork-resolve.log
           if-no-files-found: warn
           retention-days: 14
 

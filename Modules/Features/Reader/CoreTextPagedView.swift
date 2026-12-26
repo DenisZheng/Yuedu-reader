@@ -29,6 +29,7 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
     var autoReadRevealPage: Int?
     var autoReadRevealHandle: ReaderAutoReadRevealHandle?
     let onPageChanged: (Int, CoreTextReadingPosition?) -> Void
+    var onPageChangedWithVisibleSource: ((Int, CoreTextReadingPosition, String) -> Void)? = nil
     let onTapZone: (TouchAction) -> Void
     /// A swipe or drag started turning the page. Never called for turns the app
     /// issues (taps go through `onTapZone`, and TTS or 自動閱讀 are programmatic).
@@ -200,6 +201,7 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
         let updateTrace = context.coordinator.pageTurnTrace.beginUpdatePass()
         defer { context.coordinator.pageTurnTrace.endUpdatePass(updateTrace) }
         context.coordinator.currentEngine = engine
+        context.coordinator.onPageChangedWithVisibleSource = onPageChangedWithVisibleSource
         context.coordinator.sessionCoordinator = sessionCoordinator
         // Ahead of anything below that places a page: the page's `viewDidAppear` reads it.
         context.coordinator.voiceOverFocus.isPageCovered = pageIsCovered
@@ -445,6 +447,7 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
             clearExternalTargetPosition: clearExternalTargetPosition,
             currentPage: $currentPage,
             onPageChanged: onPageChanged,
+            onPageChangedWithVisibleSource: onPageChangedWithVisibleSource,
             onTapZone: onTapZone,
             onUserPageTurnBegan: onUserPageTurnBegan,
             onSwipeUpExit: onSwipeUpExit,
@@ -468,6 +471,7 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
         var sessionCoordinator: ReaderSessionCoordinator?
         @Binding var currentPage: Int
         let onPageChanged: (Int, CoreTextReadingPosition?) -> Void
+        var onPageChangedWithVisibleSource: ((Int, CoreTextReadingPosition, String) -> Void)?
         let onTapZone: (TouchAction) -> Void
         let onUserPageTurnBegan: () -> Void
         let onSwipeUpExit: () -> Void
@@ -557,6 +561,8 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
         /// anyone remembering. Instrumenting the *variable* cannot be bypassed, because
         /// assignment from outside `setCurrentPosition` no longer compiles.
         fileprivate private(set) var currentCoreTextPosition: CoreTextReadingPosition?
+        private var settledSource: (position: CoreTextReadingPosition, text: String, engineID: ObjectIdentifier)?
+        private var settleRevision: UInt64 = 0
 
         /// Why the position is changing. A new caller has to choose, which is the job.
         enum PositionWrite {
@@ -570,6 +576,8 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
 
         func setCurrentPosition(_ position: CoreTextReadingPosition?, _ write: PositionWrite) {
             currentCoreTextPosition = position
+            settleRevision &+= 1
+            settledSource = nil
             guard case let .settled(readerDriven, isPlaceholder) = write,
                   let position else { return }
             ReaderPositionSentry.shared.observeCommit(
@@ -1195,6 +1203,7 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
              clearExternalTargetPosition: @escaping () -> Void,
              currentPage: Binding<Int>,
              onPageChanged: @escaping (Int, CoreTextReadingPosition?) -> Void,
+             onPageChangedWithVisibleSource: ((Int, CoreTextReadingPosition, String) -> Void)? = nil,
              onTapZone: @escaping (TouchAction) -> Void,
              onUserPageTurnBegan: @escaping () -> Void = {},
              onSwipeUpExit: @escaping () -> Void = {},
@@ -1218,6 +1227,7 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
             self.clearExternalTargetPosition = clearExternalTargetPosition
             self._currentPage = currentPage
             self.onPageChanged = onPageChanged
+            self.onPageChangedWithVisibleSource = onPageChangedWithVisibleSource
             self.onTapZone = onTapZone
             self.onUserPageTurnBegan = onUserPageTurnBegan
             self.onSwipeUpExit = onSwipeUpExit
@@ -1634,6 +1644,8 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
             position: CoreTextReadingPosition? = nil,
             notify: Bool
         ) {
+            let source = settledSource.flatMap { source in source.position == position ? source : nil }
+            let revision = settleRevision
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
 
@@ -1656,7 +1668,12 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
                 }
 
                 if notify, didChange || position != nil {
-                    self.onPageChanged(page, position)
+                    if let source, let onVisible = self.onPageChangedWithVisibleSource,
+                       revision == self.settleRevision, source.engineID == ObjectIdentifier(self.currentEngine) {
+                        onVisible(page, source.position, source.text)
+                    } else {
+                        self.onPageChanged(page, position)
+                    }
                 }
             }
         }
@@ -1939,6 +1956,20 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
                 readingPosition(from: viewController),
                 .settled(readerDriven: readerDriven, isPlaceholder: isPlaceholderDisplay(viewController))
             )
+            if readerDriven { captureSettledVisibleSource(from: viewController) }
+        }
+
+        private func captureSettledVisibleSource(from viewController: UIViewController) {
+            // Narrow source witness: actual single-page CoreText surface only.
+            // Spread, placeholder, browser, preview and programmatic reflow lack
+            // this proof and continue with ordinary unstamped progress.
+            guard onPageChangedWithVisibleSource != nil,
+                  let page = viewController as? CoreTextPageViewController,
+                  let position = page.coreTextReadingPosition, position == currentCoreTextPosition,
+                  position.translationOffset == nil,
+                  let engineID = page.folderProofEngineID, engineID == ObjectIdentifier(currentEngine),
+                  let text = page.folderProofRenderedText else { return }
+            settledSource = (position, text, engineID)
         }
 
         var lastAppliedPageBarsRevision: UInt = 0
@@ -2050,6 +2081,7 @@ struct CoreTextPageEngineView: UIViewControllerRepresentable {
                         isPlaceholder: isPlaceholderDisplay(viewController)
                     )
                 )
+                if readerDriven { captureSettledVisibleSource(from: viewController) }
 
                 if let resolvedPage = currentEngine.pageIndex(for: position) {
                     publishCurrentPage(resolvedPage, position: position, notify: true)

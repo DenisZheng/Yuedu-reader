@@ -1887,6 +1887,7 @@ _layouts.removeAll()
         globalPage: Int
     ) -> UIViewController {
         let vc = CoreTextPageViewController()
+        vc.folderProofEngineID = ObjectIdentifier(self)
         vc.onInternalLinkTap = { [weak self] href in
             guard let self else { return }
             // Footnotes never reach here: `CoreTextPageView` intercepts both the

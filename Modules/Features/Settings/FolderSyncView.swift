@@ -155,7 +155,7 @@ struct FolderSyncView: View {
             }
             Button(localized("取消"), role: .cancel) { snapshotToRestore = nil }
         } message: { _ in
-            Text(localized("兩種方式都新增缺少的書籍，且不覆蓋本機正文。取代只適用於相容且未開啟的 EPUB 閱讀進度；TXT 進度保留在快照中，暫不寫入本機。"))
+            Text(localized("兩種方式都新增缺少的書籍，且不覆蓋本機正文。EPUB 可取代相容且未開啟的本機進度；TXT 只接受具驗證資料且尚無本機進度的書籍，首次開書再確認位置。"))
         }
     }
 
@@ -327,7 +327,7 @@ struct FolderSyncView: View {
             Text(localized("手動匯出"))
                 .foregroundStyle(DSColor.textSecondary)
         } footer: {
-            Text(localized("匯出所選本機 TXT、EPUB 原檔、基本書目及閱讀進度，每次最多 2 GiB；TXT 進度暫不支援還原。登入資料、書源和 RSS 不包含在內，檔案未另外加密。"))
+            Text(localized("匯出所選本機 TXT、EPUB 原檔、基本書目及閱讀進度，每次最多 2 GiB。TXT 只支援具有實際章節定位證明的進度；不包含登入資料、書源和 RSS，檔案未另外加密。"))
                 .dsSectionFooter()
         }
         .interfaceSectionSurface()
@@ -447,6 +447,7 @@ struct FolderSyncView: View {
         case .conflict: return localized("進度：衝突，保留本機")
         case .incompatibleVersion: return localized("進度：版本不相容，未還原")
         case .txtCoordinatesUnverified: return localized("進度：TXT 章節定位無法驗證，保留快照及本機進度")
+        case .txtVerificationPending: return localized("進度：等待首次開書核對 TXT 章節定位，尚未還原")
         case .activeReader: return localized("進度：書籍仍在閱讀或儲存進度，請關閉後重試")
         case .writeFailed: return localized("進度：儲存失敗，未確認還原")
         }

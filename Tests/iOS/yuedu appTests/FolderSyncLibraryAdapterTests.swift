@@ -227,6 +227,192 @@ struct FolderSyncLibraryAdapterTests {
         #expect(source.positionStore.loadSync(for: id.uuidString) == sourcePosition)
     }
 
+    @Test("A retained TXT engine loses first-open verification authority on teardown and replacement")
+    func retiredTXTReadyGeneration() throws {
+        let renderer = EPUBPageRenderer()
+        let bookID = UUID().uuidString
+        let file = TXTMappedTextFile(data: Data("第一章 測試\n標記在這裡".utf8), encoding: .utf8)
+        let indexes = TXTChapterParser.parseMappedChapterIndexes(file, bookTitle: "測試", rules: TXTTocRuleSet(rules: TXTChapterRuleTests.appRules))
+        defer {
+            try? FileManager.default.removeItem(at: StorageLocations.epubCharOffsets.appendingPathComponent(bookID))
+        }
+
+        func loadDeferred() throws -> any PageRenderingProvider {
+            let builder = TXTLazyAttributedStringBuilder(mappedTextFile: file, chapterIndexes: indexes)
+            renderer.loadTXT(attributedBuilder: builder, bookIdentifier: bookID, renderSize: .zero,
+                settings: EPUBTestFixtures.renderSettings(), beforeReady: { _, _ in
+                    Issue.record("Unexpected readiness before viewport")
+                })
+            return try #require(renderer.engine)
+        }
+
+        // No viewport: deterministic engine generation control without timers or
+        // layout. Model a callback that captured the token and retained the engine.
+        let loadingGeneration = renderer.advanceTXTLoadGeneration()
+        let original = try loadDeferred()
+        #expect(renderer.txtLoadGeneration == loadingGeneration)
+        let stale = renderer.txtReadyGeneration
+        #expect(renderer.isCurrentTXTReadyAction(stale, engine: original))
+        let nextLoad = renderer.advanceTXTLoadGeneration()
+        #expect(nextLoad != loadingGeneration, "A late preparation may not create another engine")
+        #expect(renderer.engine === original, "Narration may retain this exact engine")
+        #expect(!renderer.isCurrentTXTReadyAction(stale, engine: original))
+
+        let replacement = try loadDeferred()
+        let current = renderer.txtReadyGeneration
+        #expect(renderer.txtLoadGeneration == nextLoad)
+        #expect(replacement !== original)
+        #expect(renderer.isCurrentTXTReadyAction(current, engine: replacement))
+        #expect(!renderer.isCurrentTXTReadyAction(stale, engine: replacement))
+        #expect(!renderer.isCurrentTXTReadyAction(current, engine: original))
+        renderer.cancelPendingTXTReadyAction()
+        #expect(!renderer.isCurrentTXTReadyAction(current, engine: replacement))
+    }
+
+    @Test("Proof-backed TXT position applies after fresh receiver publishes the same map; changed rules defer", arguments: [false, true])
+    func proofBackedTXTRecovery(changeRules: Bool) async throws {
+        let source = try Device(), target = try Device()
+        defer { source.cleanup(); target.cleanup() }
+        let id = UUID()
+        defer {
+            TXTChapterParser.deleteCachedIndexes(bookId: id)
+            try? FileManager.default.removeItem(at: StorageLocations.readingPosition
+                .appendingPathComponent("\(id.uuidString).txt-reindex.json"))
+        }
+
+        let body = TXTChapterRuleTests.body
+        func section(_ chapter: Int, _ number: Int) -> String {
+            "\(number)、第\(chapter)章第\(number)節\n" + body + "　標記\(chapter)-\(number)在這裡。\n" + body
+        }
+        let text = (1...2).map { chapter in
+            "第\(chapter)章 大章\n" + (1...3).map { section(chapter, $0) }.joined()
+        }.joined()
+        try source.add(id, text: text)
+        let file = try TXTFileReader.readMappedTextFile(url: source.documents.appendingPathComponent("book.txt"))
+        let sourceRules = TXTTocRuleSet(rules: TXTChapterRuleTests.appRules)
+        let sourceMap = TXTChapterParser.parseMappedChapterIndexes(file, bookTitle: "测试书", rules: sourceRules)
+        try #require(sourceMap.count == 2)
+        let rendered = try await render(sourceMap, file, at: 1)
+        let marker = rendered.range(of: "標記2-2")
+        try #require(marker.location != NSNotFound)
+        let position = CoreTextReadingPosition(spineIndex: 1, charOffset: marker.location)
+        let witness = FolderTXTIndexWitness(file: file, indexes: sourceMap)
+        let evidence = FolderTXTSaveEvidence(witness: witness, renderedText: rendered as String)
+        let sourceProofValue = await evidence.proof(for: position)
+        let sourceProof = try #require(sourceProofValue)
+
+        // Actual navigator flush commits numeric coordinates and proof atomically.
+        let appearance = ReaderAppearance(
+            theme: .sepia, fontSize: 18, lineHeightMultiple: 1.4, lineSpacing: 2, paragraphSpacing: 6,
+            letterSpacing: 0, marginH: 24, marginV: 28, footerHeight: 20, writingMode: .horizontal
+        )
+        var sourceNavigator: ReaderNavigator? = ReaderNavigator(
+            initialState: ReaderPresentationState(location: ReaderLocation(position, source: .restored),
+                direction: .ltr, spreadMode: .singlePage, viewportSize: CGSize(width: 320, height: 480),
+                appearance: appearance, pagingStyle: .slide),
+            positionStore: source.positionStore, bookId: id.uuidString
+        )
+        sourceNavigator?.settle(at: position, pageIndex: nil, totalPages: nil, folderTXTEvidence: evidence)
+        await sourceNavigator?.flush()
+        #expect(try source.positionStore.folderSyncRecord(bookID: id)?.txtProof == sourceProof)
+        sourceNavigator = nil
+        let prepared = try await source.prepare(id)
+        #expect(prepared.book.position?.position == position)
+        #expect(prepared.book.txtProof == sourceProof)
+
+        // No local TXT number before the real receiver has its own published index.
+        let receipt = try await target.restore(prepared, replacePosition: true)
+        #expect(receipt.content == .imported)
+        #expect(receipt.position == .txtVerificationPending)
+        #expect(try target.positionStore.folderSyncItem(bookID: id) == nil)
+        let pending = try #require(target.positionStore.pendingFolderTXTPosition(bookID: id))
+        let record = try #require(target.store.shelfRecord(id: id))
+        let targetURL = target.documents.appendingPathComponent(record.contentFilename)
+        let numbered = TXTTocRule(id: 99, name: "數字", chapterRule: "^\\d{1,4}、.{1,30}$")
+        let targetRules = changeRules ? TXTTocRuleSet(rules: [numbered] + TXTChapterRuleTests.appRules) : sourceRules
+        let preparation = try TXTReaderPreparationService.prepare(
+            url: targetURL, bookId: id, bookTitle: record.title, ruleSet: targetRules
+        )
+        #expect(preparation.previousChapterIndexes == nil && preparation.cachedChapterIndexes == nil)
+        var lease: JSONFileReadingPositionStore.ReaderLease? = target.positionStore.retainReaderLease(for: id.uuidString)
+        let opened = try await TXTReaderIndexMigrationService.complete(
+            preparation, store: target.store, positions: target.positionStore, settings: EPUBTestFixtures.renderSettings()
+        )
+        #expect(opened.restoredPosition == nil)
+        let targetWitness = FolderTXTIndexWitness(file: preparation.mappedTextFile, indexes: opened.indexes)
+        let targetIdentity = try await targetWitness.identity()
+        if changeRules {
+            #expect(targetIdentity != sourceProof.identity)
+            let moved = try await render(opened.indexes, preparation.mappedTextFile, at: 5)
+            try #require(moved.range(of: "標記2-2").location != NSNotFound)
+            // Receiver never applies old numeric offsets through the changed map.
+            #expect(try target.positionStore.folderSyncItem(bookID: id) == nil)
+            #expect(try target.positionStore.pendingFolderTXTPosition(bookID: id) == pending)
+            let localPosition = CoreTextReadingPosition(spineIndex: 0, charOffset: 0)
+            await target.positionStore.save(localPosition, for: id.uuidString)
+            let active = try #require(lease)
+            // Even a later proof cannot overwrite an ordinary local reader save.
+            #expect(target.positionStore.commitVerifiedFolderTXTPosition(pending, actualProof: sourceProof,
+                bookID: id, readerLease: active, expectedGeneration: active.currentSaveGeneration) == .conflict)
+            #expect(target.positionStore.loadSync(for: id.uuidString) == localPosition)
+        } else {
+            #expect(targetIdentity == sourceProof.identity)
+            let active = try #require(lease)
+            let initialGeneration = active.currentSaveGeneration
+            let targetRendered = try await render(opened.indexes, preparation.mappedTextFile, at: 1)
+            let changedValue = try await targetWitness.proof(position: position, renderedText: (targetRendered as String) + "!")
+            let wrongRendered = try #require(changedValue)
+            #expect(target.positionStore.commitVerifiedFolderTXTPosition(pending, actualProof: wrongRendered,
+                bookID: id, readerLease: active, expectedGeneration: initialGeneration) == .txtCoordinatesUnverified)
+            #expect(try target.positionStore.folderSyncItem(bookID: id) == nil)
+            let verifiedValue = try await targetWitness.proof(position: position, renderedText: targetRendered as String)
+            let verified = try #require(verifiedValue)
+            #expect(verified == sourceProof)
+            let newGeneration = active.advanceSaveGeneration()
+            #expect(target.positionStore.commitVerifiedFolderTXTPosition(pending, actualProof: verified,
+                bookID: id, readerLease: active, expectedGeneration: initialGeneration) == .conflict)
+            #expect(try target.positionStore.folderSyncItem(bookID: id) == nil)
+            #expect(target.positionStore.commitVerifiedFolderTXTPosition(pending, actualProof: verified,
+                bookID: id, readerLease: active, expectedGeneration: newGeneration) == .applied)
+            #expect(try target.positionStore.pendingFolderTXTPosition(bookID: id) == nil)
+            #expect(try target.positionStore.folderSyncRecord(bookID: id)?.txtProof == verified)
+            let reopened = try TXTReaderPreparationService.prepare(
+                url: targetURL, bookId: id, bookTitle: record.title, ruleSet: targetRules
+            )
+            #expect(reopened.cachedChapterIndexes == opened.indexes)
+            let reopenedResult = try await TXTReaderIndexMigrationService.complete(
+                reopened, store: target.store, positions: target.positionStore, settings: EPUBTestFixtures.renderSettings()
+            )
+            let place = try #require(reopenedResult.restoredPosition)
+            let reopenedText = try await render(reopenedResult.indexes, reopened.mappedTextFile, at: place.spineIndex)
+            #expect(reopenedText.substring(from: place.charOffset).hasPrefix("標記2-2"))
+        }
+        lease = nil
+
+        // A retired save must fail its lease epoch check *inside* the write lock.
+        let sourceLease = source.positionStore.retainReaderLease(for: id.uuidString)
+        let retired = sourceLease.advanceSaveGeneration()
+        _ = sourceLease.advanceSaveGeneration()
+        let changedPosition = CoreTextReadingPosition(spineIndex: 1, charOffset: marker.location + 1)
+        let changedProof = await evidence.proof(for: changedPosition)
+        await source.positionStore.save(changedPosition, for: id.uuidString, folderTXTProof: changedProof,
+            readerLease: sourceLease, expectedGeneration: retired)
+        #expect(try source.positionStore.folderSyncRecord(bookID: id)?.txtProof == sourceProof)
+        #expect(source.positionStore.loadSync(for: id.uuidString) == position)
+
+        // External content change invalidates export of its former full-file proof.
+        try Data((text + "不同內容").utf8).write(to: source.documents.appendingPathComponent("book.txt"), options: .atomic)
+        let changedAsset = try await source.prepare(id)
+        #expect(changedAsset.book.assetSHA256 != prepared.book.assetSHA256)
+        #expect(changedAsset.book.txtProof == nil)
+
+        // Any later ordinary, unproven save clears the proof; exported numeric
+        // location is never retroactively stamped by current chapter rules.
+        await source.positionStore.save(position, for: id.uuidString)
+        let unstamped = try await source.prepare(id)
+        #expect(unstamped.book.txtProof == nil)
+    }
+
     @Test("Equal chapter counts with different byte boundaries cannot authenticate a TXT position")
     func sameCountDifferentBoundaries() async throws {
         let source = try Device(), target = try Device()

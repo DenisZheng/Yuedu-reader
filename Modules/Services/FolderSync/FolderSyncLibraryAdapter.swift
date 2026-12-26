@@ -2,6 +2,129 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// Evidence from one actual, published TXT index and one settled rendered chapter.
+/// Numeric positions are accepted only within this matching coordinate space. This
+/// is intentionally not a promise to remap changed chapter rules or transformations.
+struct FolderTXTIndexIdentity: Codable, Equatable, Sendable {
+    let version: Int
+    let parserVersion: Int
+    let assetSHA256: String
+    let indexSHA256: String
+    let encoding: UInt
+    let chapterCount: Int
+}
+
+struct FolderTXTPositionProof: Codable, Equatable, Sendable {
+    let identity: FolderTXTIndexIdentity
+    let spineIndex: Int
+    let charOffset: Int
+    let renderedSHA256: String
+    let renderedUTF16Length: Int
+
+    func verifies(_ item: ReadingPositionSyncItem, assetSHA256: String) -> Bool {
+        identity.version == 1 && identity.parserVersion == TXTChapterParser.indexVersion &&
+        identity.assetSHA256 == assetSHA256 && Self.validDigest(identity.assetSHA256) &&
+        Self.validDigest(identity.indexSHA256) && Self.validDigest(renderedSHA256) &&
+        (1...16_384).contains(identity.chapterCount) &&
+        (1...2_097_152).contains(renderedUTF16Length) &&
+        spineIndex >= 0 && spineIndex < identity.chapterCount &&
+        charOffset >= 0 && charOffset < renderedUTF16Length &&
+        item.spineIndex == spineIndex && item.charOffset == charOffset &&
+        item.translationOffset == nil && item.textVersion == nil && item.countsPictures == true
+    }
+
+    private static func validDigest(_ digest: String) -> Bool {
+        digest.utf8.count == 64 &&
+            digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+}
+
+/// One live, canonical builder's source and index. Full-file hashing happens
+/// lazily off the UI executor, once per reader/index generation. An externally
+/// changed file can only export a stamp when the staged full SHA still matches;
+/// the receiver independently verifies the actual rendered chapter text.
+actor FolderTXTIndexWitness {
+    private let file: TXTMappedTextFile
+    private let indexes: [TXTMappedChapterIndex]
+    private var cachedIdentity: FolderTXTIndexIdentity?
+
+    init(file: TXTMappedTextFile, indexes: [TXTMappedChapterIndex]) {
+        self.file = file
+        self.indexes = indexes
+    }
+
+    // Avoid charging ordinary reader saves an unbounded additional full-file
+    // scan. Large TXT snapshots still preserve their bytes and legacy position.
+    static let maximumWitnessBytes = 64 * 1024 * 1024
+
+    func identity() throws -> FolderTXTIndexIdentity? {
+        guard file.byteCount > 0, file.byteCount <= Self.maximumWitnessBytes,
+              (1...16_384).contains(indexes.count) else { return nil }
+        try Task.checkCancellation()
+        if let cachedIdentity { return cachedIdentity }
+        let identity = try SourcePerfTrace.span("folderSync.txt.proof",
+            "bytes=\(file.byteCount) chapters=\(indexes.count) main=\(Thread.isMainThread)") {
+            var previousEnd = 0
+            for (ordinal, entry) in indexes.enumerated() {
+                guard entry.index == ordinal, entry.byteRange.lowerBound >= previousEnd,
+                      entry.byteRange.upperBound <= file.byteCount else {
+                    throw TXTLocationMigration.Failure.invalidIndex
+                }
+                previousEnd = entry.byteRange.upperBound
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let encodedIndex = try encoder.encode(indexes)
+            return FolderTXTIndexIdentity(version: 1, parserVersion: TXTChapterParser.indexVersion,
+                assetSHA256: Self.hash(file.data), indexSHA256: Self.hash(encodedIndex),
+                encoding: file.encoding.rawValue, chapterCount: indexes.count)
+        }
+        try Task.checkCancellation()
+        cachedIdentity = identity
+        return identity
+    }
+
+    func proof(position: CoreTextReadingPosition, renderedText: String) throws -> FolderTXTPositionProof? {
+        guard indexes.indices.contains(position.spineIndex), position.translationOffset == nil,
+              position.charOffset >= 0, renderedText.utf8.count <= 2_097_152 else { return nil }
+        let length = renderedText.utf16.count
+        guard position.charOffset < length, let identity = try identity() else { return nil }
+        try Task.checkCancellation()
+        return FolderTXTPositionProof(identity: identity, spineIndex: position.spineIndex,
+            charOffset: position.charOffset, renderedSHA256: Self.hash(Data(renderedText.utf8)),
+            renderedUTF16Length: length)
+    }
+
+    private static func hash(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Captured from the actual settled chapter, not regenerated from current global rules.
+struct FolderTXTSaveEvidence: Sendable {
+    let witness: FolderTXTIndexWitness
+    let renderedText: String
+
+    func proof(for position: CoreTextReadingPosition) async -> FolderTXTPositionProof? {
+        do { return try await witness.proof(position: position, renderedText: renderedText) }
+        catch {
+            // A missing proof is intentional: still save the ordinary position,
+            // but it cannot be considered a portable TXT reading location.
+            return nil
+        }
+    }
+}
+
+struct FolderSyncPositionRecord: Equatable, Sendable {
+    let item: ReadingPositionSyncItem
+    let txtProof: FolderTXTPositionProof?
+}
+
+struct FolderTXTPendingPosition: Codable, Equatable, Sendable {
+    let item: ReadingPositionSyncItem
+    let proof: FolderTXTPositionProof
+}
+
 /// Independent, minimal, portable local-library schema. Do not encode ReadingBook
 /// itself: online-source settings, browsing runtime state and URLs are not admitted.
 struct FolderSyncBook: Codable, Equatable, Sendable {
@@ -12,6 +135,7 @@ struct FolderSyncBook: Codable, Equatable, Sendable {
     var assetSHA256: String
     var byteCount: Int
     var position: ReadingPositionSyncItem?
+    var txtProof: FolderTXTPositionProof? = nil
 }
 
 struct FolderSyncPreparedBook: Sendable {
@@ -24,7 +148,7 @@ enum FolderSyncContentReceipt: String, Sendable, Equatable {
 }
 
 enum FolderSyncPositionReceipt: String, Sendable, Equatable {
-    case none, applied, alreadyMatching, conflict, incompatibleVersion, txtCoordinatesUnverified, activeReader, writeFailed
+    case none, applied, alreadyMatching, conflict, incompatibleVersion, txtCoordinatesUnverified, txtVerificationPending, activeReader, writeFailed
 }
 
 struct FolderSyncRestoreResult: Sendable, Equatable {
@@ -99,19 +223,24 @@ enum FolderSyncLibraryAdapter {
         let filename = local.contentFilename
         let source = documentsDirectory.appendingPathComponent(filename, isDirectory: false)
         let suffix = (filename as NSString).pathExtension.lowercased()
-        let position = try positionStore.folderSyncItem(bookID: bookID)
+        let record = try positionStore.folderSyncRecord(bookID: bookID)
         let staged = stagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: false)
         let identity = try await copyAndHash(source: source, destination: staged)
         do {
             guard let current = store.shelfRecord(id: bookID), supports(current),
                   current.contentFilename == filename,
                   current.title == local.title, current.author == local.author,
-                  try positionStore.folderSyncItem(bookID: bookID) == position else {
+                  try positionStore.folderSyncRecord(bookID: bookID) == record else {
                 throw FolderSyncLibraryError.changedLibrary
+            }
+            let proof = record.flatMap { record -> FolderTXTPositionProof? in
+                guard suffix == "txt", let proof = record.txtProof,
+                      proof.verifies(record.item, assetSHA256: identity.sha256) else { return nil }
+                return proof
             }
             let book = FolderSyncBook(id: bookID, title: local.title, author: local.author,
                                       suffix: suffix, assetSHA256: identity.sha256,
-                                      byteCount: identity.byteCount, position: position)
+                                      byteCount: identity.byteCount, position: record?.item, txtProof: proof)
             try validate(book)
             return FolderSyncPreparedBook(book: book, stagedURL: staged)
         } catch {
@@ -203,13 +332,15 @@ enum FolderSyncLibraryAdapter {
     private static func restorePosition(_ book: FolderSyncBook, store: JSONFileReadingPositionStore,
                                         replacePosition: Bool) -> FolderSyncPositionReceipt {
         guard let item = book.position else { return .none }
-        // TXT numeric positions index a *particular* published chapter map. Matching
-        // source bytes, UUID, or even today's rule set cannot prove which map was
-        // used when this unstamped V1 position was saved. A freshly imported TXT
-        // with a position but no corresponding cached index cannot open at all.
-        // Keep the snapshot's legacy position intact, but never create or replace
-        // the destination TXT position file until we can verify its source identity.
-        guard book.suffix != "txt" else { return .txtCoordinatesUnverified }
+        if book.suffix == "txt" {
+            // Do not write numeric TXT progress during folder import: a fresh
+            // reader has no chapter index yet. Store a proof-backed proposal only,
+            // which the real first-open renderer verifies after publishing its index.
+            guard let proof = book.txtProof, proof.verifies(item, assetSHA256: book.assetSHA256) else {
+                return .txtCoordinatesUnverified
+            }
+            return store.queueFolderTXTPosition(.init(item: item, proof: proof), bookID: book.id)
+        }
         return store.restoreFolderSyncItem(item, bookID: book.id, replaceExisting: replacePosition)
     }
 
