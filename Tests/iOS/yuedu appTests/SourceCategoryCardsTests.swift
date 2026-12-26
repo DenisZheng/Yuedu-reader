@@ -92,7 +92,8 @@ struct SourceCategoryCardsTests {
         let (home, group) = await loaded(section, by: provider)
         #expect(home.rows.map(\.policy) == [.serialPerSource, .serialPerSource])
 
-        let cards = try #require(cards(group))
+        let cardValues = self.cards(group)
+        let cards = try #require(cardValues)
         #expect(cards.map(\.title) == ["玄幻", "都市"])
         #expect(cards.first?.books.prefix(3).map(\.title) == ["甲", "乙", "丙"])
         #expect(cards.first?.bookCount == 4)
