@@ -1,0 +1,578 @@
+name: Full unit regression and host correction
+run-name: Full regression · 35dc9fc · ${{ github.sha }}
+
+'on':
+  push:
+    branches: [ci/full-unit-regression-35dc9fc]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reader-fork-full-regression-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'DenisZheng/Yuedu-reader' && github.ref == 'refs/heads/ci/full-unit-regression-35dc9fc'
+    runs-on: macos-26-intel
+    timeout-minutes: 335
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        phase: [unit]
+    defaults:
+      run:
+        shell: bash
+    env:
+      REGRESSION_PHASE: ${{ matrix.phase }}
+      PROJECT: Yuedu-Reader.xcodeproj
+      SCHEME: Reader-Fork-Dev
+      EXPECTED_SOURCE: 35dc9fc1d4e70c2723a336405c3f933a1cc5ee3c
+
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 35dc9fc1d4e70c2723a336405c3f933a1cc5ee3c
+          persist-credentials: false
+
+      - name: Record exact source and Intel runner
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(uname -m)" = x86_64
+          {
+            echo "Tested candidate: $(git rev-parse HEAD)"
+            echo "Source tree: $(git rev-parse HEAD^{tree})"
+            test "$(git rev-parse HEAD^{tree})" = d2fab3b807bdd121239f4489b1a6d69650154538
+            echo "Run/attempt: $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+            echo "Workflow-only commit: $GITHUB_SHA"
+            echo "Workflow branch: $GITHUB_REF"
+            echo "Runner architecture: $(uname -m)"
+            echo "Runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          } | tee "$RUNNER_TEMP/upstream-exact-source.log"
+
+      - name: Check selected toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          developer = run('xcode-select', '-p')
+          os.environ['DEVELOPER_DIR'] = developer
+          xcode = run('xcodebuild', '-version')
+          swift = run('xcrun', 'swiftc', '--version')
+          sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-version')
+          print(xcode, swift, 'iPhoneOS SDK: ' + sdk, sep='\n')
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'upstream-exact-source.log'), 'a') as receipt:
+              print(xcode, swift, 'iPhoneOS SDK: ' + sdk, sep='\n', file=receipt)
+          compiler = re.search(r'Swift version (\d+)\.(\d+)', swift)
+          sdk_version = tuple(map(int, sdk.split('.')[:2]))
+          if not compiler or tuple(map(int, compiler.groups())) < (6, 2):
+              raise SystemExit('本地Swift包要求Swift 6.2+；请使用兼容的Xcode，不自动下载/升级工具链。')
+          if sdk_version < (26, 0) or sdk_version == (27, 0):
+              raise SystemExit('需要26.x稳定SDK或27.1+；27.0 SDK缺少当前新API分支的ReservedRegion。')
+          build = re.search(r'Build version ([A-Za-z0-9]+)', xcode)
+          if not build:
+              raise SystemExit('无法识别Xcode build version')
+          with open(os.environ['GITHUB_ENV'], 'a') as file:
+              file.write('DEVELOPER_DIR=' + developer + '\n')
+              for key, directory in [('SOURCE_PACKAGES', 'ReaderForkSourcePackages'), ('ARCHIVE', 'ReaderFork.xcarchive'), ('IPA_OUTPUT', 'ReaderForkIPA')]:
+                  file.write(key + '=' + os.path.join(os.environ['RUNNER_TEMP'], directory) + '\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as file:
+              file.write('build=' + build.group(1) + '\n')
+          PY
+
+      - name: Check workflow and packaging contracts
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin f03732baa3274abe318e0ffc01640e7b9e496d4b
+          git diff --exit-code FETCH_HEAD HEAD -- Info.plist Yuedu-Reader.xcodeproj/project.pbxproj Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved Resources/Yuedu-Reader.entitlements Widget/Yuedu-Reader-Widget.entitlements ShareExtension/Yuedu-Reader-ShareExtension.entitlements .github/workflows/build-ios.yml
+          python3 -B -m unittest discover -s scripts/tests -p 'test_*ipa*.py'
+          python3 -B -m unittest discover -s scripts/tests -p 'test_fork_configuration.py'
+
+      - name: Cache SwiftPM dependencies only
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.SOURCE_PACKAGES }}
+          key: reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/**/Package.swift', 'Yuedu-Reader.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-
+
+      - name: Resolve locked dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-resolve.log"
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Check localization
+        run: scripts/check_localizations.rb
+
+      - name: Full host regression
+        id: host_checks
+        continue-on-error: true
+        if: matrix.phase == 'unit'
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/full-host"
+          failures=0
+          run_host() {
+            local name="$1"; shift
+            local statuses
+            if "$@" 2>&1 | tee "$RUNNER_TEMP/full-host/$name.log"; then
+              statuses=("${PIPESTATUS[@]}")
+            else
+              statuses=("${PIPESTATUS[@]}")
+            fi
+            printf '%s\t%s\t%s\n' "$name" "${statuses[0]}" "${statuses[1]}" >> "$RUNNER_TEMP/full-host/status.tsv"
+            if (( statuses[0] != 0 || statuses[1] != 0 )); then failures=$((failures + 1)); fi
+            return 0
+          }
+          run_host python-all python3 -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
+          run_host wrapper python3 -B scripts/tests/xctest_wrapper_test.py
+          run_host license ruby scripts/tests/licensing_contract_test.rb
+          run_host localization ruby scripts/check_localizations.rb
+          run_host aozora python3 -B -m unittest discover -s scripts/aozora_catalog -p 'test_*.py' -v
+          run_host fidelity python3 -B -m unittest discover -s scripts/fidelity -p 'test_*.py' -v
+          run_host trends python3 -B -m unittest discover -s scripts/trends -p 'test_*.py' -v
+          run_host lexbor-vendor bash scripts/verify_vendored_lexbor.sh
+          run_host lexbor-swift xcrun swift test --package-path Packages/CLexbor --scratch-path "$RUNNER_TEMP/CLexborTests"
+          run_host diagnostics bash scripts/test_local_diagnostics.sh
+          run_host rss-auth bash scripts/test_rss_notification_authorization.sh
+          test "$failures" -eq 0
+
+      - name: Verify booted compatible Intel simulator
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/full-sim-readiness.py" <<'PY'
+          #!/usr/bin/env python3
+          """Readiness gate for a disposable hosted simulator with one already accepted Xcode.
+          No alternate Xcode, device creation, erase, dependency resolution change, or test.
+          Writes GITHUB_ENV YUEDU_DEST only after an eligible, booted Intel iPhone is proven.
+          """
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          import uuid
+          from pathlib import Path
+          
+          MAX_SECONDS = 1500
+          START = time.monotonic()
+          TEMP = Path(os.environ["RUNNER_TEMP"])
+          LOG = TEMP / "full-sim-readiness.log"
+          SDK_CMD = ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"]
+          DEST_CMD = [
+              "xcodebuild", "-showdestinations",
+              "-project", os.environ["PROJECT"], "-scheme", os.environ["SCHEME"],
+              "-clonedSourcePackagesDirPath", os.environ["SOURCE_PACKAGES"],
+              "-disableAutomaticPackageResolution", "-onlyUsePackageVersionsFromResolvedFile",
+          ]
+          
+          
+          def run(args, limit):
+              remaining = MAX_SECONDS - (time.monotonic() - START)
+              if remaining <= 0:
+                  raise SystemExit("Simulator readiness budget exhausted")
+              timeout = min(limit, remaining)
+              with LOG.open("a", encoding="utf-8") as log:
+                  print("$", *args, "(timeout %.1fs)" % timeout, file=log, flush=True)
+                  try:
+                      result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                              text=True, errors="replace", timeout=timeout)
+                      print(result.stdout, file=log)
+                      print("exit=%s" % result.returncode, file=log, flush=True)
+                      return result.returncode, result.stdout
+                  except subprocess.TimeoutExpired as error:
+                      output = error.stdout or ""
+                      if isinstance(output, bytes):
+                          output = output.decode("utf-8", errors="replace")
+                      print(output, file=log)
+                      print("TIMEOUT", file=log, flush=True)
+                      return None, output
+          
+          
+          def eligible(log):
+              ids = set()
+              available = False
+              for line in log.splitlines():
+                  if "Available destinations for" in line:
+                      available = True
+                  elif "Ineligible destinations for" in line or "Unavailable destinations for" in line:
+                      available = False
+                  if not available or not re.search(r"\bplatform:\s*iOS Simulator\s*,", line):
+                      continue
+                  identity = re.search(r"\bid:\s*([0-9a-fA-F-]{36})\b", line)
+                  archs = re.findall(r"\barch:\s*([A-Za-z0-9_]+)", line)
+                  if identity and "x86_64" in archs:
+                      ids.add(identity.group(1).upper())
+              return ids
+          
+          
+          def candidates(inventory, sdk):
+              rows = []
+              for runtime, devices in inventory["devices"].items():
+                  match = re.search(r"\.iOS-(\d+)-(\d+)(?:-(\d+))?$", runtime)
+                  if not match:
+                      continue
+                  version = (int(match.group(1)), int(match.group(2)), int(match.group(3) or "0"))
+                  if version[:2] > sdk:
+                      continue
+                  for dev in devices:
+                      if not dev.get("isAvailable") or "iphone" not in dev["name"].lower():
+                          continue
+                      udid = str(uuid.UUID(dev["udid"])).upper()
+                      device_name = dev["name"]
+                      low = device_name.lower()
+                      rank = 3 if "pro max" in low else 2 if "pro" in low else 1 if "max" in low else 0
+                      rows.append((version, rank, device_name, udid, dev.get("state", "unknown")))
+              return sorted(rows, reverse=True)
+          
+          
+          def showdestinations(label):
+              code, output = run(DEST_CMD, 75)
+              (TEMP / ("full-destinations-" + label + ".log")).write_text(output, encoding="utf-8")
+              return eligible(output) if code == 0 else set()
+          
+          
+          def main():
+              if os.uname().machine != "x86_64" or not os.environ.get("DEVELOPER_DIR"):
+                  raise SystemExit("Expected hosted x86_64 runner and accepted DEVELOPER_DIR")
+              with LOG.open("a", encoding="utf-8") as log:
+                  print("DEVELOPER_DIR=", os.environ["DEVELOPER_DIR"], file=log)
+                  print("host=", os.uname().machine, file=log)
+              code, sdk_text = run(SDK_CMD, 45)
+              if code != 0:
+                  raise SystemExit("Cannot read simulator SDK of accepted Xcode")
+              sdk = tuple(int(part) for part in sdk_text.strip().split(".")[:2])
+              if len(sdk) != 2:
+                  raise SystemExit("Cannot parse simulator SDK")
+              code, inventory_text = run(["xcrun", "simctl", "list", "devices", "available", "--json"], 90)
+              if code != 0:
+                  raise SystemExit("Cannot read available simctl inventory")
+              (TEMP / "full-sim-inventory.json").write_text(inventory_text, encoding="utf-8")
+              options = candidates(json.loads(inventory_text), sdk)
+              if not options:
+                  raise SystemExit("No compatible available iPhone in accepted Xcode inventory")
+              # First see if Xcode already exposes destinations; never use placeholders or a
+              # different Xcode. If it exposes none, try bounded boot/readiness recovery.
+              initial = showdestinations("initial")
+          
+              # Prefer highest runtime, but if Xcode already exposes an eligible candidate,
+              # prioritize the highest such candidate first. At most two candidate UDIDs.
+              ordered = [o for o in options if o[3] in initial] + [o for o in options if o[3] not in initial]
+              for version, _, name, udid, initial_state in ordered[:2]:
+                  with LOG.open("a", encoding="utf-8") as log:
+                      print("Candidate", name, version, udid, initial_state, file=log, flush=True)
+                  # bootstatus -b boots when needed, waits until the chosen simulator is ready.
+                  code, _ = run(["xcrun", "simctl", "bootstatus", udid, "-b"], 600)
+                  accepted = False
+                  if code == 0:
+                      # This query is supplemental: some iOS runtime images do not contain
+                      # uname. If it runs and says anything other than x86_64, reject. The
+                      # actual Xcode destination MUST independently explicitly say x86_64.
+                      arch_code, arch_output = run(["xcrun", "simctl", "spawn", udid, "uname", "-m"], 20)
+                      arch_ok = arch_code != 0 or (
+                          arch_output.strip().splitlines() and arch_output.strip().splitlines()[-1] == "x86_64"
+                      )
+                      if arch_ok:
+                          for attempt in range(1, 4):
+                              listed = showdestinations(udid + "-" + str(attempt))
+                              if udid in listed:
+                                  accepted = True
+                                  break
+                              if attempt < 3 and (MAX_SECONDS - (time.monotonic() - START)) > 5:
+                                  time.sleep(5)
+                  if accepted:
+                      value = "id=" + udid
+                      with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+                          print("YUEDU_DEST=" + value, file=f)
+                          print("YUEDU_SIM_UDID=" + udid, file=f)
+                          print("YUEDU_SCHEME=" + os.environ["SCHEME"], file=f)
+                      with LOG.open("a", encoding="utf-8") as log:
+                          print("Accepted booted explicit x86_64 destination:", name, version, value, file=log)
+                      print("Accepted", name, version, value)
+                      return
+                  # On this disposable hosted runner only, release a simulator we attempted
+                  # to boot (initially Shutdown), never erase, delete, or touch an already
+                  # booted simulator. This frees resources for the one remaining attempt.
+                  if initial_state == "Shutdown" and (MAX_SECONDS - (time.monotonic() - START)) > 30:
+                      run(["xcrun", "simctl", "shutdown", udid], 45)
+              raise SystemExit("No booted compatible iPhone matched explicit x86_64 Xcode destination; no tests run")
+          
+          
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 "$RUNNER_TEMP/full-sim-readiness.py"
+
+      - name: Execute complete phase inventory and regression
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/full-regression-phase.sh" <<'PHASE'
+          #!/usr/bin/env bash
+          # Full offline regression phase. Run on a fresh standard hosted simulator only.
+          # Required env supplied by exact-source workflow preflight and readiness:
+          # EXPECTED_SOURCE, PROJECT, SCHEME, SOURCE_PACKAGES, DEVELOPER_DIR,
+          # YUEDU_DEST, YUEDU_SIM_UDID, RUNNER_TEMP. First arg unit|ui-a|ui-b.
+          set -euo pipefail
+          phase="$1"
+          case "$phase" in unit|ui-a|ui-b) ;; *) echo "Invalid phase" >&2; exit 2;; esac
+          : "${EXPECTED_SOURCE:?}" "${PROJECT:?}" "${SCHEME:?}" "${SOURCE_PACKAGES:?}" "${DEVELOPER_DIR:?}" "${YUEDU_DEST:?}" "${YUEDU_SIM_UDID:?}" "${RUNNER_TEMP:?}"
+          [[ "$EXPECTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          [[ "$(uname -m)" = x86_64 ]]
+          [[ "$YUEDU_DEST" == *"$YUEDU_SIM_UDID"* ]]
+          [[ "$SCHEME" == Reader-Fork-Dev ]]
+          export YUEDU_SCHEME="$SCHEME"
+          DD="$RUNNER_TEMP/FullRegressionDD-$phase"
+          OUT="$RUNNER_TEMP/full-regression-$phase"
+          mkdir -p "$OUT"
+          printf '%s\n' "$EXPECTED_SOURCE" > "$OUT/source-sha.txt"
+          git rev-parse HEAD^{tree} > "$OUT/source-tree.txt"
+          xcodebuild -help > "$OUT/xcodebuild-help.log" 2>&1
+          COMMON=(-derivedDataPath "$DD" -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM=)
+          XCOMMON=(-project "$PROJECT" -scheme "$SCHEME" -destination "$YUEDU_DEST" -configuration Debug -parallel-testing-enabled NO "${COMMON[@]}")
+          xcodebuild build-for-testing "${XCOMMON[@]}" -resultBundlePath "$OUT/build.xcresult" 2>&1 | tee "$OUT/build.log"
+          xcodebuild test-without-building "${XCOMMON[@]}" -enumerate-tests -test-enumeration-style flat -test-enumeration-format json -test-enumeration-output-path "$OUT/enumeration.json" 2>&1 | tee "$OUT/enumeration.log"
+          test -s "$OUT/enumeration.json"
+          # Exact known safety/deferred selectors from source audit. No auto-continue after
+          # failed tests/no inventory. Swift Testing method names include ().
+          unit_skip=(
+           'yuedu appTests/S8RepresentativeSourceTests'
+           'yuedu appTests/RSSRealPackImportTests/offlineFullPack()'
+           'yuedu appTests/ComicSourcesDebugTests/validateDecode()'
+           'yuedu appTests/ComicSourcesDebugTests/validateSearchURLs()'
+           'yuedu appTests/ComicSourcesDebugTests/validateExplore()'
+           'yuedu appTests/ComicSourcesDebugTests/debugDiscover()'
+           'yuedu appTests/ComicSourcesDebugTests/debugPipeline()'
+           'yuedu appTests/CoreTextChunkSlicerCorpusSweepTests/sweepCorpus()'
+           'yuedu appTests/CommonSourcesSmokeTests'
+           'yuedu appTests/AudiobookChapterSmokeTests'
+           'yuedu appTests/AggregateSearchSmokeTests/guangyuSourcesKeyFollowsConfiguredSite()'
+           'yuedu appTests/RenderFidelityOracleTests/captureRenderFidelity()'
+           'yuedu appTests/ListMarkerProbeTests/probeListMarkers()'
+           'yuedu appTests/FeedIntegrationTests/opmlParserImportsUSFeeds()'
+           'yuedu appTests/FeedIntegrationTests/fetchAndParseAllFeeds()'
+           'yuedu appTests/FeedIntegrationTests/feedDiscoveryFindsKnownFeeds()'
+          )
+          ui_skip=(
+           'yuedu appUITests/CalibrePromoUITests'
+           'yuedu appUITests/SourcesPromoUITests'
+           'yuedu appUITests/RedChamberProductionUITests'
+           'yuedu appUITests/WorkFillUITests'
+          )
+          case "$phase" in
+           unit) only='yuedu appTests'; skip=("${unit_skip[@]}"); time_budget=15000;;
+           ui-a) only='yuedu appUITests'; skip=("${ui_skip[@]}"); time_budget=15000;;
+           ui-b) only='yuedu appUITests/WorkFillUITests'; skip=(); time_budget=7200;;
+          esac
+          printf '%s\n' "$only" > "$OUT/only-selector.txt"
+          if [[ "$phase" == ui-b ]]; then
+            : > "$OUT/deferred-selectors.txt"
+          else
+            printf '%s\n' "${skip[@]}" > "$OUT/deferred-selectors.txt"
+          fi
+          # Sanity check exact target/class/function spellings against enumeration, fail if
+          # missing (not a runtime result/coverage validator). If JSON uses different schema or
+          # spellings, review actual inventory and change the *workflow-only* filter mapping.
+          python3 - "$OUT/enumeration.json" "$only" "$OUT/deferred-selectors.txt" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          d=json.loads(Path(sys.argv[1]).read_text())
+          leaves=[]
+          def visit(x):
+              if isinstance(x, str):
+                  leaves.append(x)
+              elif isinstance(x, list):
+                  for item in x: visit(item)
+              elif isinstance(x, dict):
+                  for v in x.values(): visit(v)
+          visit(d)
+          selectors=[sys.argv[2]]+Path(sys.argv[3]).read_text().splitlines()
+          for sel in selectors:
+              for token in sel.split('/'):
+                  # Require the source symbol, allowing module qualification and XCTest/Swift
+                  # Testing function parentheses. Do not use display-title-only matching.
+                  # Exact attribution/coverage must be checked in actual xcresult identifiers.
+                  symbol=token.removesuffix('()')
+                  pattern=r'(?<![A-Za-z0-9_])'+re.escape(symbol)+r'(?![A-Za-z0-9_])'
+                  if not any(re.search(pattern,t) for t in leaves):
+                      raise SystemExit('Selector symbol not present in enumeration: '+sel+' / '+symbol)
+          PY
+          args=("-only-testing:$only")
+          # Bash 3.2 nounset sees zero-element arrays as undefined: use + guard.
+          if [[ "$phase" != ui-b ]]; then
+            for selector in "${skip[@]}"; do args+=("-skip-testing:$selector"); done
+          fi
+          pids=()
+          pid_count=0
+          cleanup() {
+            if ((pid_count > 0)); then
+              for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+              for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+            fi
+          }
+          trap cleanup EXIT
+          wait_port() {
+            python3 - "$1" "$2" <<'PY'
+          import os, socket, sys, time
+          p, port = map(int,sys.argv[1:]); end=time.monotonic()+30
+          while time.monotonic()<end:
+              os.kill(p,0)
+              try:
+                  with socket.create_connection(('127.0.0.1',port),timeout=0.5):
+                      break
+              except OSError:
+                  time.sleep(0.25)
+          else: raise SystemExit('fixture TCP timeout: '+str(port))
+          PY
+          }
+          start_fixture() {
+            local name="$1" port="$2" script="$3"; shift 3
+            # A pre-existing listener would produce a false positive. Require unoccupied port.
+            python3 - "$port" <<'PY'
+          import socket,sys
+          with socket.socket() as s:
+              s.settimeout(0.5)
+              if s.connect_ex(('127.0.0.1',int(sys.argv[1])))==0:
+                  raise SystemExit('fixture port already occupied')
+          PY
+            python3 -I "$script" "$@" > "$OUT/$name.fixture.log" 2>&1 &
+            last_pid=$!
+            pids+=("$last_pid")
+            pid_count=$((pid_count+1))
+            wait_port "$last_pid" "$port"
+            kill -0 "$last_pid"
+          }
+          if [[ "$phase" == unit || "$phase" == ui-a ]]; then
+            start_fixture module-library 18766 scripts/module_library_fixture.py
+            curl --fail --silent --show-error --max-time 5 http://127.0.0.1:18766/uitest-module.json > "$OUT/module-library.health.json"
+          fi
+          if [[ "$phase" == ui-a ]]; then
+            # Use only the exact fresh hosted simulator selected by readiness.
+            DEBUG_APP="$(python3 - "$DD" <<'PY'
+          import sys, plistlib
+          from pathlib import Path
+          found=[]
+          for p in (Path(sys.argv[1])/'Build/Products/Debug-iphonesimulator').glob('*.app'):
+              with (p/'Info.plist').open('rb') as f:
+                  d=plistlib.load(f)
+              if d.get('CFBundleIdentifier')=='dev.denis.readerfork.dev':
+                  found.append(p)
+          assert len(found)==1,found
+          print(found[0])
+          PY
+          )"
+            xcrun simctl install "$YUEDU_SIM_UDID" "$DEBUG_APP"
+            xcrun simctl get_app_container "$YUEDU_SIM_UDID" dev.denis.readerfork.dev data > "$OUT/debug-app-container.txt"
+            xcrun simctl terminate "$YUEDU_SIM_UDID" dev.denis.readerfork.dev || true
+            python3 - "$OUT" <<'PY'
+          import sys
+          from pathlib import Path
+          dst=Path(sys.argv[1])
+          def patch(name,old,new):
+              p=(Path('scripts')/name).read_text()
+              assert p.count(old)==1,(name,old)
+              (dst/name).write_text(p.replace(old,new))
+          patch('navigation_swipe_fixture.py','com.zhangruilin.yuedureader','dev.denis.readerfork.dev')
+          for name in ['narou_reading_fixture.py','reader_chrome_fixture.py']:
+              patch(name,'("", PORT)','("127.0.0.1", PORT)')
+          # The Narou fixture reads tracked test content relative to its file. The
+          # temporary loopback-only copy must preserve the exact checkout root.
+          narou=(dst/'narou_reading_fixture.py')
+          narou_text=narou.read_text()
+          old_root='pathlib.Path(__file__).resolve().parent.parent'
+          assert narou_text.count(old_root)==1
+          narou.write_text(narou_text.replace(old_root, 'pathlib.Path('+repr(str(Path.cwd()))+')'))
+          PY
+            python3 -I "$OUT/navigation_swipe_fixture.py" clean --simulator "$YUEDU_SIM_UDID"
+            python3 -I "$OUT/navigation_swipe_fixture.py" prepare --simulator "$YUEDU_SIM_UDID"
+            start_fixture nav-swipe 18765 "$OUT/navigation_swipe_fixture.py" serve
+            start_fixture ai-recommendation 18767 scripts/ai_recommendation_fixture.py
+            start_fixture search-paging 18768 scripts/search_paging_fixture.py
+            start_fixture narou-reading 18770 "$OUT/narou_reading_fixture.py"
+            start_fixture reader-chrome 18771 "$OUT/reader_chrome_fixture.py"
+            start_fixture module-repository 18772 scripts/module_repository_fixture.py
+            start_fixture source-category 18773 scripts/source_category_cards_fixture.py
+            start_fixture search-selection 18774 scripts/search_selection_fixture.py
+            python3 -I scripts/rss_rule_opening_fixture.py > "$OUT/rss-rule.fixture.log" 2>&1 &
+            last_pid=$!
+            pids+=("$last_pid")
+            pid_count=$((pid_count+1))
+            rss_port="$(python3 - "$last_pid" "$OUT/rss-rule.fixture.log" <<'PY'
+          from pathlib import Path
+          import os,re,sys,time
+          p=int(sys.argv[1]); log=Path(sys.argv[2]); end=time.monotonic()+30
+          while time.monotonic()<end:
+              os.kill(p,0)
+              vals=re.findall(r'^port=(\d+)$',log.read_text(),re.M)
+              if len(vals)==1 and 0<int(vals[0])<65536:
+                  print(vals[0]); break
+              time.sleep(.25)
+          else: raise SystemExit('RSS dynamic port missing')
+          PY
+          )"
+            wait_port "$last_pid" "$rss_port"
+            curl --fail --silent --show-error --max-time 5 "http://127.0.0.1:$rss_port/icon.png" >/dev/null
+            export TEST_RUNNER_RSS_RULE_OPENING_FIXTURE_PORT="$rss_port"
+          elif [[ "$phase" == ui-b ]]; then
+            start_fixture work-fill 18771 scripts/work_fill_fixture.py
+          fi
+          # Always attempt result extraction, even if wrapper fails. User result still fails
+          # if the wrapper, fixture or extraction fails. Never declare coverage on this alone.
+          status=0
+          bash scripts/xctest.sh -t "$time_budget" -l "$OUT/tests.log" -- "${COMMON[@]}" -resultBundlePath "$OUT/tests.xcresult" "${args[@]}" || status=$?
+          if ((pid_count > 0)); then
+            for pid in "${pids[@]}"; do kill -0 "$pid" || status=1; done
+          fi
+          if [[ -d "$OUT/tests.xcresult" ]]; then
+            scripts/verify_test_run.sh 1 "$OUT/tests.xcresult" || status=1
+            xcrun xcresulttool get test-results summary --path "$OUT/tests.xcresult" > "$OUT/tests.summary.json" || status=1
+            xcrun xcresulttool get test-results tests --path "$OUT/tests.xcresult" > "$OUT/tests.tests.json" || status=1
+            python3 - "$OUT/tests.summary.json" <<'PY' || status=1
+          import json,sys
+          d=json.load(open(sys.argv[1]))
+          assert d.get('passedTests',0)>0,d
+          assert d.get('failedTests',0)==0,d
+          PY
+          else
+            status=1
+          fi
+          [[ "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE" ]] || status=1
+          [[ -z "$(git status --porcelain)" ]] || status=1
+          exit "$status"
+          PHASE
+          bash "$RUNNER_TEMP/full-regression-phase.sh" "$REGRESSION_PHASE"
+
+      - name: Enforce host gate after simulator diagnostics
+        if: always()
+        env:
+          HOST_RESULT: ${{ steps.host_checks.outcome }}
+        run: test "$HOST_RESULT" = success
+
+      - name: Upload full regression receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: full-regression-35dc9fc-${{ matrix.phase }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/upstream-exact-source.log
+            ${{ runner.temp }}/readerfork-resolve.log
+            ${{ runner.temp }}/full-sim-readiness.log
+            ${{ runner.temp }}/full-sim-inventory.json
+            ${{ runner.temp }}/full-destinations-*.log
+            ${{ runner.temp }}/full-host/
+            ${{ runner.temp }}/full-regression-${{ matrix.phase }}/
+          if-no-files-found: warn
+          retention-days: 14
