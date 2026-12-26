@@ -1,0 +1,388 @@
+name: Folder sync Intel probe and unsigned preview
+run-name: Folder sync Intel · c6bb7bc · ${{ github.sha }}
+
+# Isolated preview gate; the existing Release workflow stays manual.
+'on':
+  push:
+    branches: [ci/folder-sync-intel-c6bb7bc]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reader-fork-folder-sync-intel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'DenisZheng/Yuedu-reader' && github.ref == 'refs/heads/ci/folder-sync-intel-c6bb7bc'
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROJECT: Yuedu-Reader.xcodeproj
+      SCHEME: Reader-Fork-Dev
+      EXPECTED_SHA: c6bb7bc0fd2cff99222733b9695abaf54227e7f4
+
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: c6bb7bc0fd2cff99222733b9695abaf54227e7f4
+          persist-credentials: false
+
+      - name: Record exact source and Intel runner
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(uname -m)" = x86_64
+          {
+            echo "Tested candidate: $(git rev-parse HEAD)"
+            echo "Workflow-only commit: $GITHUB_SHA"
+            echo "Workflow branch: $GITHUB_REF"
+            echo "Runner architecture: $(uname -m)"
+            echo "Runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          } | tee "$RUNNER_TEMP/folder-sync-exact-source.log"
+
+      - name: Check selected toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          developer = run('xcode-select', '-p')
+          os.environ['DEVELOPER_DIR'] = developer
+          xcode = run('xcodebuild', '-version')
+          swift = run('xcrun', 'swiftc', '--version')
+          sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-version')
+          print(xcode, swift, 'iPhoneOS SDK: ' + sdk, sep='\n')
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'folder-sync-exact-source.log'), 'a') as receipt:
+              print(xcode, swift, 'iPhoneOS SDK: ' + sdk, sep='\n', file=receipt)
+          compiler = re.search(r'Swift version (\d+)\.(\d+)', swift)
+          sdk_version = tuple(map(int, sdk.split('.')[:2]))
+          if not compiler or tuple(map(int, compiler.groups())) < (6, 2):
+              raise SystemExit('本地Swift包要求Swift 6.2+；请使用兼容的Xcode，不自动下载/升级工具链。')
+          if sdk_version < (26, 0) or sdk_version == (27, 0):
+              raise SystemExit('需要26.x稳定SDK或27.1+；27.0 SDK缺少当前新API分支的ReservedRegion。')
+          build = re.search(r'Build version ([A-Za-z0-9]+)', xcode)
+          if not build:
+              raise SystemExit('无法识别Xcode build version')
+          with open(os.environ['GITHUB_ENV'], 'a') as file:
+              file.write('DEVELOPER_DIR=' + developer + '\n')
+              for key, directory in [('SOURCE_PACKAGES', 'ReaderForkSourcePackages'), ('ARCHIVE', 'ReaderFork.xcarchive'), ('IPA_OUTPUT', 'ReaderForkIPA')]:
+                  file.write(key + '=' + os.path.join(os.environ['RUNNER_TEMP'], directory) + '\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as file:
+              file.write('build=' + build.group(1) + '\n')
+          PY
+
+      - name: Check workflow and packaging contracts
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin f03732baa3274abe318e0ffc01640e7b9e496d4b
+          git diff --exit-code FETCH_HEAD HEAD -- Info.plist Yuedu-Reader.xcodeproj/project.pbxproj Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved Resources/Yuedu-Reader.entitlements Widget/Yuedu-Reader-Widget.entitlements ShareExtension/Yuedu-Reader-ShareExtension.entitlements .github/workflows/build-ios.yml
+          python3 -B -m unittest discover -s scripts/tests -p 'test_*ipa*.py'
+          python3 -B -m unittest discover -s scripts/tests -p 'test_fork_configuration.py'
+
+      - name: Cache SwiftPM dependencies only
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.SOURCE_PACKAGES }}
+          key: reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/**/Package.swift', 'Yuedu-Reader.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-
+
+      - name: Resolve locked dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-resolve.log"
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Folder sync and existing regression tests
+        run: |
+          set -euo pipefail
+          export YUEDU_SCHEME="$SCHEME"
+          # Select only from destinations that THIS accepted DEVELOPER_DIR actually
+          # advertises. Do not call sim.sh here: it can select another Xcode.
+          xcodebuild -showdestinations \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$RUNNER_TEMP/folder-sync-destinations.log"
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/folder-sync-simulators.json"
+          YUEDU_DEST="$(python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          tmp = Path(os.environ['RUNNER_TEMP'])
+          listed = set()
+          available_section = False
+          for line in (tmp / 'folder-sync-destinations.log').read_text().splitlines():
+              if 'Available destinations for' in line:
+                  available_section = True
+              elif 'Ineligible destinations for' in line or 'Unavailable destinations for' in line:
+                  available_section = False
+              if not available_section or not re.search(r'\bplatform:\s*iOS Simulator\s*,', line):
+                  continue
+              match = re.search(r'\bid:\s*([0-9a-fA-F-]{36})\b', line)
+              archs = re.findall(r'\barch:\s*([A-Za-z0-9_]+)', line)
+              if match and (not archs or 'x86_64' in archs):
+                  listed.add(match.group(1).upper())
+
+          sdk_text = subprocess.check_output(
+              ['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'], text=True).strip()
+          sdk = tuple(int(x) for x in sdk_text.split('.')[:2])
+          rows = []
+          for runtime, devices in json.loads((tmp / 'folder-sync-simulators.json').read_text())['devices'].items():
+              match = re.search(r'\.iOS-(\d+)-(\d+)(?:-\d+)?$', runtime)
+              if not match:
+                  continue
+              version = tuple(map(int, match.groups()))
+              if version > sdk:
+                  continue
+              for dev in devices:
+                  if not dev.get('isAvailable') or 'iphone' not in dev['name'].lower():
+                      continue
+                  udid = dev['udid']
+                  if udid.upper() not in listed:
+                      continue
+                  name = dev['name']
+                  name_rank = 3 if 'pro max' in name.lower() else 2 if 'pro' in name.lower() else 1 if 'max' in name.lower() else 0
+                  rows.append((version, name_rank, name, udid))
+          if not rows:
+              raise SystemExit('No eligible Intel iPhone simulator for the accepted Xcode; stopping before tests.')
+          version, _, name, udid = max(rows)
+          with (tmp / 'folder-sync-exact-source.log').open('a') as receipt:
+              print('Developer directory:', os.environ['DEVELOPER_DIR'], file=receipt)
+              print('iPhoneSimulator SDK:', sdk_text, file=receipt)
+              print('Destination:', name, '.'.join(map(str, version)), udid, file=receipt)
+          print('id=' + udid)
+          PY
+          )"
+          export YUEDU_DEST
+          test -n "$YUEDU_DEST"
+          cat "$RUNNER_TEMP/folder-sync-exact-source.log"
+          bash scripts/xctest.sh -t 3600 -l "$RUNNER_TEMP/folder-sync-tests.log" -- \
+            -resultBundlePath "$RUNNER_TEMP/folder-sync-regression.xcresult" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -only-testing:'yuedu appTests/FolderSyncTransportTests' \
+            -only-testing:'yuedu appTests/FolderSyncLibraryAdapterTests' \
+            -only-testing:'yuedu appTests/ReadingPositionSyncTests' \
+            -only-testing:'yuedu appTests/AuthAndICloudConfigurationTests' \
+            -only-testing:'yuedu appTests/WebDAVVersionedBackupTests' \
+            -only-testing:'yuedu appTests/TXTChapterRuleTests' \
+            -only-testing:'yuedu appTests/TXTLocationMigrationTests' \
+            -only-testing:'yuedu appTests/TXTReaderIndexMigrationTests' \
+            -only-testing:'yuedu appTests/ReaderPresentationContractTests' \
+            -only-testing:'yuedu appTests/ReaderContinuousProgressTests' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM=
+          for suite in 'Independent Files folder transport' 'Folder sync local library' 'Reading position sync' 'Fork 本地身份与 iCloud 配置' 'S7 WebDAV versioned backup' 'TXTChapterRuleTests' 'TXTLocationMigrationTests' 'TXTReaderIndexMigrationTests' 'ReaderPresentationContractTests' 'ReaderContinuousProgressTests'; do
+            grep -F "Suite \"$suite\" passed" "$RUNNER_TEMP/folder-sync-tests.log"
+          done
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Upload simulator receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: folder-sync-intel-c6bb7bc-test-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/folder-sync-tests.log
+            ${{ runner.temp }}/folder-sync-destinations.log
+            ${{ runner.temp }}/folder-sync-simulators.json
+            ${{ runner.temp }}/folder-sync-exact-source.log
+            ${{ runner.temp }}/folder-sync-regression.xcresult
+            ${{ runner.temp }}/readerfork-resolve.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Check localization
+        run: scripts/check_localizations.rb
+
+      - name: Archive unsigned device app
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --exit-code HEAD --
+          xcodebuild archive \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE" \
+            -resultBundlePath "$RUNNER_TEMP/ReaderForkArchive.xcresult" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution \
+            -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-archive.log"
+
+      - name: Verify archived device executables
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$RUNNER_TEMP/folder-sync-device-verification.log"
+          import hashlib, json, os, plistlib, re, subprocess
+          from pathlib import Path
+
+          def digest(stream):
+              h = hashlib.sha256()
+              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                  h.update(chunk)
+              return h.hexdigest()
+
+          checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if checkout != os.environ["EXPECTED_SHA"]:
+              raise SystemExit("Archived checkout does not match tested candidate")
+          root = Path(os.environ["ARCHIVE"]) / "Products" / "Applications"
+          apps = list(root.glob("*.app"))
+          if len(apps) != 1:
+              raise SystemExit("Expected exactly one archived main app")
+          app = apps[0]
+          extensions = sorted((app / "PlugIns").glob("*.appex"))
+          expected_main = "com.deniszheng.legadopro"
+          expected_extensions = {expected_main + ".widget", expected_main + ".shareextension"}
+          if len(extensions) != len(expected_extensions):
+              raise SystemExit("Expected exactly Widget and ShareExtension")
+
+          records = []
+          seen_extensions = set()
+          for bundle in [app, *extensions]:
+              with (bundle / "Info.plist").open("rb") as stream:
+                  info = plistlib.load(stream)
+              identifier = info.get("CFBundleIdentifier")
+              if bundle == app:
+                  if identifier != expected_main:
+                      raise SystemExit("Unexpected archived main app id")
+              else:
+                  if identifier not in expected_extensions or identifier in seen_extensions:
+                      raise SystemExit("Unexpected or duplicate archived extension id")
+                  seen_extensions.add(identifier)
+              if info.get("CFBundleSupportedPlatforms") != ["iPhoneOS"]:
+                  raise SystemExit("Not an iPhoneOS bundle: " + str(identifier))
+              name = info.get("CFBundleExecutable", "")
+              executable = bundle / name
+              if not name or Path(name).name != name or not executable.is_file() or executable.is_symlink():
+                  raise SystemExit("Missing regular bundle executable: " + str(identifier))
+              # An arm64 simulator slice also reports arm64. Read the actual Mach-O
+              # LC_BUILD_VERSION for every slice and require the IOS device platform.
+              archs = subprocess.check_output(
+                  ["xcrun", "lipo", "-archs", str(executable)], text=True).split()
+              if "arm64" not in archs or set(archs) - {"arm64", "arm64e"} or len(set(archs)) != len(archs):
+                  raise SystemExit("Not an arm64 iPhoneOS executable: " + str(identifier) + " " + str(archs))
+              platforms = {}
+              for arch in archs:
+                  build = subprocess.check_output(
+                      ["xcrun", "vtool", "-arch", arch, "-show-build", str(executable)],
+                      text=True)
+                  print(identifier, arch, build, sep="\n", flush=True)
+                  commands = re.findall(r"^\s*cmd\s+(\S+)\s*$", build, re.MULTILINE)
+                  detected = re.findall(r"^\s*platform\s+(\S+)\s*$", build, re.MULTILINE)
+                  if commands.count("LC_BUILD_VERSION") != 1 or len(detected) != 1 or detected[0].upper() not in {"IOS", "2"}:
+                      raise SystemExit("Mach-O is not device IOS: " + str(identifier) + "/" + arch)
+                  platforms[arch] = "IOS"
+              with executable.open("rb") as stream:
+                  sha = digest(stream)
+              records.append({
+                  "bundle_id": identifier,
+                  "ipa_path": "Payload/" + executable.relative_to(root).as_posix(),
+                  "sha256": sha,
+                  "platform": "iPhoneOS",
+                  "mach_o_platforms": platforms,
+              })
+          if seen_extensions != expected_extensions:
+              raise SystemExit("Missing required archived extension")
+          receipt = {"tested_sha": checkout, "bundles": records}
+          print(json.dumps(receipt, indent=2), flush=True)
+          (Path(os.environ["RUNNER_TEMP"]) / "folder-sync-device-verification.json").write_text(
+              json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Package IPA and checksum
+        run: python3 -B scripts/package_unsigned_ipa.py --archive "$ARCHIVE" --output "$IPA_OUTPUT"
+
+      - name: Verify packaged IPA checksum and executable receipts
+        run: |
+          set -euo pipefail
+          (
+            cd "$IPA_OUTPUT"
+            /usr/bin/shasum -a 256 -c LegadoPro-unsigned.ipa.sha256
+          ) | tee "$RUNNER_TEMP/folder-sync-checksum.log"
+          python3 - <<'PY' | tee -a "$RUNNER_TEMP/folder-sync-checksum.log"
+          import hashlib, json, os, zipfile
+          from pathlib import Path
+          receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "folder-sync-device-verification.json").read_text())
+          if receipt["tested_sha"] != os.environ["EXPECTED_SHA"] or len(receipt["bundles"]) != 3:
+              raise SystemExit("Wrong device-archive receipt")
+          ipa = Path(os.environ["IPA_OUTPUT"]) / "LegadoPro-unsigned.ipa"
+          with zipfile.ZipFile(ipa) as archive:
+              paths = archive.namelist()
+              for record in receipt["bundles"]:
+                  path = record["ipa_path"]
+                  if paths.count(path) != 1:
+                      raise SystemExit("Missing or duplicate IPA executable: " + path)
+                  h = hashlib.sha256()
+                  with archive.open(path) as stream:
+                      for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  if h.hexdigest() != record["sha256"]:
+                      raise SystemExit("Archive and IPA executable differ: " + path)
+                  print("Verified packaged device executable:", record["bundle_id"], record["sha256"])
+          PY
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: legadopro-folder-sync-intel-c6bb7bc-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.IPA_OUTPUT }}/LegadoPro-unsigned.ipa
+            ${{ env.IPA_OUTPUT }}/LegadoPro-unsigned.ipa.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload device archive receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: folder-sync-intel-c6bb7bc-archive-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/folder-sync-exact-source.log
+            ${{ runner.temp }}/readerfork-archive.log
+            ${{ runner.temp }}/ReaderForkArchive.xcresult
+            ${{ runner.temp }}/folder-sync-device-verification.log
+            ${{ runner.temp }}/folder-sync-device-verification.json
+            ${{ runner.temp }}/folder-sync-checksum.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload build failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reader-fork-folder-sync-intel-c6bb7bc-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/folder-sync-tests.log
+            ${{ runner.temp }}/readerfork-resolve.log
+            ${{ runner.temp }}/readerfork-archive.log
+            ${{ runner.temp }}/ReaderForkArchive.xcresult
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Describe artifact limits
+        run: |
+          printf '%s\n' \
+            "- Tested source SHA: $EXPECTED_SHA" \
+            "- Workflow-only SHA: $GITHUB_SHA" \
+            '- 模拟器回归证据来自 Intel x86_64；Release 真机归档是独立检查的 iPhoneOS arm64。' \
+            '## LegadoPro 未签名 IPA' \
+            '- 这是Release真机架构的未签名产物；安装前需要自行签名。' \
+            '- 不包含Apple证书或provisioning profile，不发布Release或上传TestFlight。' \
+            '- 限定模拟器回归通过后构建；未执行RSS实源或侧载真机验收。' \
+            '- CloudKit 保持停用；資料夾授權與 App Group/分享擴充功能須真機驗收。' \
+            >> "$GITHUB_STEP_SUMMARY"
