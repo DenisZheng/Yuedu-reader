@@ -1,0 +1,247 @@
+name: Release LegadoPro 3.0.7 (12)
+run-name: Release 3.0.7 (12) · verified main
+
+# 一次性发布分支；main 不自动发布。
+'on':
+  push:
+    branches: [ci/release-3.0.7]
+    paths: ['.github/workflows/release-3.0.7.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reader-fork-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    if: github.repository == 'DenisZheng/Yuedu-reader' && github.ref == 'refs/heads/ci/release-3.0.7'
+    runs-on: macos-26-intel
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROJECT: Yuedu-Reader.xcodeproj
+      SCHEME: Reader-Fork-Dev
+
+    steps:
+      - name: Checkout selected branch or tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: 4b448d8613000324bc1a166e38045e85618e061e
+
+      - name: Verify pinned source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '4b448d8613000324bc1a166e38045e85618e061e'
+          test "$(git rev-parse HEAD^{tree})" = 'c40733462438be431d0d5fc1691e5f25fd7c5201'
+          grep -Fx 'MARKETING_VERSION = 3.0.7' xcconfig/Yuedu-reader_version.xcconfig
+          grep -Fx 'CURRENT_PROJECT_VERSION = 12' xcconfig/Yuedu-reader_version.xcconfig
+          git log -1 --format='%H %s'
+
+      - name: Check selected toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+          developer = run('xcode-select', '-p')
+          os.environ['DEVELOPER_DIR'] = developer
+          xcode = run('xcodebuild', '-version')
+          swift = run('xcrun', 'swiftc', '--version')
+          sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-version')
+          print(xcode, swift, 'iPhoneOS SDK: ' + sdk, sep='\n')
+          compiler = re.search(r'Swift version (\d+)\.(\d+)', swift)
+          sdk_version = tuple(map(int, sdk.split('.')[:2]))
+          if not compiler or tuple(map(int, compiler.groups())) < (6, 2):
+              raise SystemExit('本地Swift包要求Swift 6.2+；请使用兼容的Xcode，不自动下载/升级工具链。')
+          if sdk_version < (26, 0) or sdk_version == (27, 0):
+              raise SystemExit('需要26.x稳定SDK或27.1+；27.0 SDK缺少当前新API分支的ReservedRegion。')
+          build = re.search(r'Build version ([A-Za-z0-9]+)', xcode)
+          if not build:
+              raise SystemExit('无法识别Xcode build version')
+          with open(os.environ['GITHUB_ENV'], 'a') as file:
+              file.write('DEVELOPER_DIR=' + developer + '\n')
+              for key, directory in [('SOURCE_PACKAGES', 'ReaderForkSourcePackages'), ('ARCHIVE', 'ReaderFork.xcarchive'), ('IPA_OUTPUT', 'ReaderForkIPA')]:
+                  file.write(key + '=' + os.path.join(os.environ['RUNNER_TEMP'], directory) + '\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as file:
+              file.write('build=' + build.group(1) + '\n')
+          PY
+
+      - name: Check workflow and packaging contracts
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p 'test_*ipa*.py'
+          python3 -B -m unittest discover -s scripts/tests -p 'test_fork_configuration.py'
+
+      - name: Cache SwiftPM dependencies only
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.SOURCE_PACKAGES }}
+          key: reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-${{ hashFiles('Yuedu-Reader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/**/Package.swift', 'Yuedu-Reader.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            reader-fork-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build }}-
+
+      - name: Resolve locked dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-resolve.log"
+          git diff --exit-code -- "$PROJECT/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+      - name: Archive unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project "$PROJECT" -scheme "$SCHEME" \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE" \
+            -resultBundlePath "$RUNNER_TEMP/ReaderForkArchive.xcresult" \
+            -clonedSourcePackagesDirPath "$SOURCE_PACKAGES" \
+            -disableAutomaticPackageResolution \
+            -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+            2>&1 | tee "$RUNNER_TEMP/readerfork-archive.log"
+
+      - name: Package IPA and checksum
+        run: python3 -B scripts/package_unsigned_ipa.py --archive "$ARCHIVE" --output "$IPA_OUTPUT"
+
+      - name: Verify release bundle identities, versions and architecture
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, plistlib, subprocess, zipfile, hashlib, json
+          output = pathlib.Path(os.environ['IPA_OUTPUT'])
+          ipa = output / 'LegadoPro-unsigned.ipa'
+          app, = (pathlib.Path(os.environ['ARCHIVE']) / 'Products/Applications').glob('*.app')
+          bundles = [app, *sorted((app / 'PlugIns').glob('*.appex'))]
+          expected = {'com.deniszheng.legadopro', 'com.deniszheng.legadopro.widget', 'com.deniszheng.legadopro.shareextension'}
+          actual = set()
+          with zipfile.ZipFile(ipa) as z:
+              assert z.testzip() is None
+              for bundle in bundles:
+                  prefix = 'Payload/' + str(bundle.relative_to(app.parent)) + '/'
+                  info = plistlib.loads(z.read(prefix + 'Info.plist'))
+                  bundle_id = info['CFBundleIdentifier']
+                  assert bundle_id not in actual and bundle_id in expected, bundle_id
+                  actual.add(bundle_id)
+                  assert info['CFBundleShortVersionString'] == '3.0.7', info
+                  assert str(info['CFBundleVersion']) == '12', info
+                  assert info['CFBundleSupportedPlatforms'] == ['iPhoneOS'], info
+                  exe = bundle / info['CFBundleExecutable']
+                  assert hashlib.sha256(z.read(prefix + exe.name)).digest() == hashlib.sha256(exe.read_bytes()).digest()
+                  arch = subprocess.check_output(['lipo', '-archs', str(exe)], text=True).strip()
+                  assert arch.split() == ['arm64'], arch
+                  build = subprocess.check_output(['xcrun', 'vtool', '-show-build', str(exe)], text=True)
+                  assert any(line.split() == ['platform', 'IOS'] for line in build.splitlines()), build
+                  assert prefix + 'embedded.mobileprovision' not in z.namelist()
+                  print(bundle_id, info['CFBundleShortVersionString'], info['CFBundleVersion'], arch)
+          assert actual == expected
+          digest = hashlib.file_digest(ipa.open('rb'), 'sha256').hexdigest()
+          assert (output / (ipa.name + '.sha256')).read_text().strip() == digest + '  ' + ipa.name
+          receipt = dict(source='4b448d8613000324bc1a166e38045e85618e061e', tree='c40733462438be431d0d5fc1691e5f25fd7c5201', version='3.0.7', build='12', sha256=digest, run=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'])
+          (output / 'release-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          print(receipt)
+          PY
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: legadopro-unsigned-ipa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.IPA_OUTPUT }}/LegadoPro-unsigned.ipa
+            ${{ env.IPA_OUTPUT }}/LegadoPro-unsigned.ipa.sha256
+            ${{ env.IPA_OUTPUT }}/release-receipt.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reader-fork-build-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/readerfork-resolve.log
+            ${{ runner.temp }}/readerfork-archive.log
+            ${{ runner.temp }}/ReaderForkArchive.xcresult
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Describe artifact limits
+        run: |
+          printf '%s\n' \
+            '## LegadoPro 未签名 IPA' \
+            '- 这是Release真机架构的未签名产物；安装前需要自行签名。' \
+            '- 不包含Apple证书或provisioning profile；校验后发布GitHub Release，不上传TestFlight。' \
+            '- 本工作流只编译/打包，不执行RSS实源或替代阶段行为验收。' \
+            '- CloudKit仍暂停；用户选定文件夹的快照功能独立；App Group和分享扩展取决于自签授权。' \
+            >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: ipa
+    if: github.repository == 'DenisZheng/Yuedu-reader' && github.ref == 'refs/heads/ci/release-3.0.7' && needs.ipa.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified artifact from this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: legadopro-unsigned-ipa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-files
+
+      - name: Verify exact source, checksum and receipt before publishing
+        working-directory: release-files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: DenisZheng/Yuedu-reader
+        run: |
+          set -euo pipefail
+          sha256sum -c LegadoPro-unsigned.ipa.sha256
+          python3 - <<'PY'
+          import hashlib, json, os
+          with open('release-receipt.json') as f:
+              r=json.load(f)
+          with open('LegadoPro-unsigned.ipa','rb') as f:
+              digest=hashlib.file_digest(f,'sha256').hexdigest()
+          assert r == dict(source='4b448d8613000324bc1a166e38045e85618e061e', tree='c40733462438be431d0d5fc1691e5f25fd7c5201', version='3.0.7', build='12', sha256=digest, run=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT']), r
+          PY
+          test "$(gh api repos/DenisZheng/Yuedu-reader/git/ref/heads/main --jq '.object.sha')" = '4b448d8613000324bc1a166e38045e85618e061e'
+          existing_tags="$(gh api repos/DenisZheng/Yuedu-reader/git/matching-refs/tags/legadopro-v3.0.7 --jq '.[] | select(.ref=="refs/tags/legadopro-v3.0.7") | .ref')"
+          test -z "$existing_tags"
+          if gh release view legadopro-v3.0.7 --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Release already exists; will not overwrite.' >&2
+            exit 1
+          fi
+
+      - name: Publish verified unsigned IPA
+        working-directory: release-files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: DenisZheng/Yuedu-reader
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          ## LegadoPro 3.0.7（Build 12）
+
+          - 新增通过系统「文件」选择文件夹的手动书架快照备份与恢复，可选择 iCloud Drive；支持本地 TXT、普通 EPUB，不新增 CloudKit 或 iCloud 私有容器 entitlement。WebDAV 保持现有行为，CloudKit 仍暂停。
+          - 保留原有阅读进度保护与内容校验；无法证明 TXT 坐标兼容时延后恢复，避免写入错误进度。原生数据库仍保留在本地。
+          - 合入精选的上游修复，保留本分支 RSS 与书源兼容策略；修复二进制音频下载边界、重定向策略、静态请求头缓存和启动初始化相关问题。
+          - 没有合入大规模阅读引擎升级。
+
+          ### 验证范围
+          主线 Localization CI 通过；此前本地修复后定向验证 45/45 通过。修复后未重跑完整回归；双设备 iCloud Drive 与全能签真机验收仍待验证。
+          本附件为 iPhoneOS arm64 Release 未签名 IPA，含 Widget 与 ShareExtension。安装前需要自行签名；App Group 等能力取决于签名授权。附 SHA-256 文件供校验。
+          NOTES
+          gh release create legadopro-v3.0.7 LegadoPro-unsigned.ipa LegadoPro-unsigned.ipa.sha256 --repo "$GH_REPO" --target '4b448d8613000324bc1a166e38045e85618e061e' --title 'LegadoPro 3.0.7（12）· 未签名 IPA' --notes-file notes.md
+          gh release view legadopro-v3.0.7 --repo "$GH_REPO" --json url,tagName,isDraft,assets
