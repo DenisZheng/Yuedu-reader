@@ -25,6 +25,8 @@
 | 查看已确认产品决策和实施步骤 | [最终方案 v2.0](development-plan.md) · [分阶段执行计划](implementation-plan.md) |
 | 查看当前主线、已完成能力与下一步 | [项目当前状态](STATUS.md) · [3.0.6（11）更新说明](../release-notes/legadopro-3.0.6.md) |
 | 查看实际进度、测试结果与阻碍 | [验证记录](validation.md) · [项目代理指南](../../AGENTS.md) |
+| 无需 iCloud entitlement 的文件夹快照同步与 TXT 位置首开校验 | [iCloud Drive 文件夹同步](../icloud-drive-folder-sync.md)（已合入 main） |
+| 上游精选两批修复、RSS 兼容门槛及定向回归 | [上游精选第一批](upstream-first-2026-12-25.md) · [上游精选第二批](upstream-second-2026-12-25.md)（已合入 main） |
 | 独立分支的首批正则、配置保真、文件源与规则包订阅更新 | [首批功能实施与验收](first-functional-parity-batch.md) |
 | mainJs主脚本、固定输入回归、人工确认及已合入状态 | [mainJs主脚本验收](main-js-source-batch.md)（已验收并合入远端main） |
 | 批量正文、章节回存与单章回退 | [批量正文验收](content-batch-source-batch.md)（自动／实站适配／人工通过，已合入main并Push） |

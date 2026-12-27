@@ -13,7 +13,7 @@ Paths below are relative to the repository root. Read only the section relevant 
 | Account, sign-in, Google Sign-In, Apple Sign-In | `Modules/Services/Account/`, `Modules/Features/Settings/ProfileView.swift`, `Modules/Features/Settings/UserDetailView.swift`, `Modules/Features/Settings/LoginView.swift`, `Targets/Yuedu/SharedApp/GlobalSettings.swift` |
 | TTS | `Modules/Core/TTS/`, `Modules/Features/Reader/TTS/`, `Modules/Features/Settings/TTSSettingsView.swift` |
 | Search | `Modules/Features/Search/`, `Modules/Services/Online/SearchAggregator.swift` |
-| Sync and offline download | `Modules/Services/iCloud/`, `Modules/Services/WebDAV/`, `Modules/Services/Network/`, `Modules/Services/Online/OnlineReadingPipeline.swift`, `Modules/Features/Settings/DownloadManagementView.swift` |
+| Sync and offline download | `Modules/Services/FolderSync/`, `Modules/Features/Settings/FolderSyncView.swift`, `Modules/Services/iCloud/`, `Modules/Services/WebDAV/`, `Modules/Services/Network/`, `Modules/Services/Online/OnlineReadingPipeline.swift`, `Modules/Features/Settings/DownloadManagementView.swift` |
 | RSS, comics, replacement rules | `Modules/Services/RSS/`, `Modules/Features/RSS/`, `Modules/Core/Comic/`, `Modules/Features/Manga/`, `Modules/Core/Replace/`, `Modules/Features/Settings/ReplaceRuleListView.swift` |
 
 
