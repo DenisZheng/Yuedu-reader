@@ -2,6 +2,64 @@
 
 本文件只记录实际执行证据和阻碍。计划见 [implementation-plan.md](implementation-plan.md)，不能把环境检查或文档完成当作 RSS 已实现。
 
+## a6bccfef 完整回归与 Folder Sync 验收（2026-12-27）
+
+本次在独立 worktree `local/full-regression-a6bccfe` 对指定候选执行完整回归，没有修改生产代码、签名配置、CloudKit 权限或用户数据。受测源码与 tree 已核验：
+
+- commit：`a6bccfef35f20c2582024be021039a792b8708a5`
+- tree：`ef53edf2903cd925d1d3d9e8e4dff471fd1f901a`
+- scheme/configuration：`Reader-Fork-Dev` / `Debug`
+- macOS：27.3.1（26C91），CPU：arm64
+- Xcode：27.2（27B52），Swift：6.4.2，iOS Simulator SDK：27.2；本机没有工作流偏好的 Xcode 26.6（17F113），没有下载或切换工具链
+- 专用模拟器：iPhone 18 Pro，`13E173F9-D0D9-458A-80C8-43F6B64AA495`；Unit 另用 iPhone 18 Pro Max，`85CD10F3-48E1-4C93-A8D5-EBB2F1C9498F`
+- SwiftPM 使用现有 `Package.resolved`，未产生 diff；最终产物使用本地 Simulator ad-hoc 签名，避免 `CODE_SIGNING_ALLOWED=NO` 造成 Keychain `errSecMissingEntitlement (-34018)`，没有 Apple 开发者签名或工程签名改动
+
+### 构建与宿主检查
+
+- `xcodebuild build-for-testing`：`** TEST BUILD SUCCEEDED **`，最终日志与结果包：`.artifacts/full-regression-a6bccfe/producer/build.log`、`.artifacts/full-regression-a6bccfe/producer/build.xcresult`
+- `.xctestrun`：`.artifacts/full-regression-a6bccfe/DerivedData/Build/Products/Reader-Fork-Dev_iphonesimulator27.2-arm64.xctestrun`，SHA-256：`31999cf40e9358c74b5ae3fe91fb582d459120108e5855a81dfccc5810aaac5e`
+- 产物核验：7 个 app/extension/test Mach-O 均为 `arm64`、`IOSSIMULATOR`；主 App 为 ad-hoc 签名
+- 11 项宿主检查全部通过：Python、wrapper、license、localization、Aozora、fidelity、trends、Lexbor vendor、CLexbor Swift、diagnostics、RSS authorization。状态文件：`.artifacts/full-regression-a6bccfe/host/status.tsv`
+- 本地化检查再次输出 `Localization OK`；最终 worktree `git diff --check` 无输出
+- Files 文件夹同步方案的 entitlements 只保留 App Group，没有 `iCloud` 或 `CloudKit` entitlement
+
+### 三阶段测试结果
+
+所有阶段均使用同一份 `.xctestrun`，先保存实际 `enumeration.json`，再按工作流 selector 和安全排除清单运行。selector、枚举和实际结果的核对记录在 `.artifacts/full-regression-a6bccfe/selector-audit.json`。
+
+| 阶段 | selector / 排除 | 实际用例 | 通过 | 失败 | 跳过 | smoke |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Unit | `yuedu appTests`；17 个工作流安全排除，展开 33 个枚举项 | 7396 | 7156 | 68 | 172 | 3/3 通过 |
+| UI-A | `yuedu appUITests`；排除 CalibrePromo、SourcesPromo、RedChamberProduction、WorkFill，4 个枚举项 | 242 | 143 | 76 | 23 | 3/3 通过 |
+| UI-B | `yuedu appUITests/WorkFillUITests`；无排除 | 1 | 1 | 0 | 0 | 3/3 通过 |
+
+完整日志、结果包、`xcresulttool` JSON 和 selector 文件分别位于 `.artifacts/full-regression-a6bccfe/unit-final/`、`ui-a/`、`ui-b/`。`verify_test_run.log` 对 Unit 和 UI-A 如实记录失败数，对 UI-B 记录 1/1 通过。
+
+重点用例全部通过：
+
+- `BookSourceRowEntriesTests`：4/4，含 `readsOnceAfterLoad`
+- `FolderSyncLibraryAdapterTests`：13/13，含 `proofBackedTXTRecovery`、`txtMarkerDeferredOnFreshReceiver(changeRules:)`、`activeReaderDefersRestore`、`navigatorOwnsRestoreLease`
+- `FolderSyncTransportTests`：9/9，含 `staleBindingActions`、`reauthorizationKeepsReceipt`
+
+### 失败分类与判断
+
+Unit 的 68 项失败和 UI-A 的 76 项失败没有被改成“通过”。从完整 failure identifier、错误正文和运行环境看，主要是：
+
+- Unit 34 项为 YueduCoreText/当前 Simulator 排版基线与旧 golden/capability 断言差异；
+- Unit 11 项为 Fork 已确认的产品默认或测试契约差异，例如官方模块默认关闭、公共库展示策略、根 Tab 和繁体文案；
+- Unit 10 项依赖未随仓库提供的私有绝对路径或外部 EPUB/RULE 语料；
+- Unit 6 项是 Unit 宿主未处于前台时，生产 RSS WebKit bridge 的安全门拒绝；该守卫保留，不为单测放宽；本机 `open -a Simulator` 也无法执行，因为系统未安装名为 `Simulator` 的应用；
+- 其余 Unit 项为独立渲染、异步时序或固定大音频 fixture 超过当前 8 MiB 响应预算；
+- UI-A 失败集中在上游 UI 断言与本 Fork 的根 Tab、模块/公共库默认、书架预置数据、截图语料和交互路径不一致，UI-B 的 WorkFill 本地闭环通过。
+
+因此，这次结果证明了候选可以编译，宿主合同、Folder Sync/BookSource 重点回归和 WorkFill 闭环通过；它没有证明“整个上游 UI/排版回归在本 Fork 上全绿”。对 PR #3 文件夹同步及已集成的上游修复，建议保留候选并进入针对 Fork 的审查；在不整理上述 Fork 专属排除/基线前，不建议把本次 full regression 标为无条件全绿或直接以“全量通过”合并。
+
+### 未验证项与回滚
+
+未验证真实 iCloud Drive 双设备恢复、全能签安装、真机权限和 Files picker、iOS 17 运行时、Xcode 26.6、RSS R265/R267 实源、真实网站/账号/Cookie/付费服务，以及 Widget/Share Extension 的真机行为。所有请求均为本地 fixture 或离线测试，未导出私人书源、RSS 账号、令牌或 Cookie。
+
+本次没有生产源码改动；回归产物和日志均在 `.artifacts/full-regression-a6bccfe/`。验证记录提交后，回滚只需撤销本地验证记录提交，不触碰应用数据或签名配置。
+
 ## 隐私保护、RSS 日期解析与审查修复回归（2026-12-13）
 
 基于 `0889179d` 修复两轮双轴代码审查报告的全部阻断项与规范问题，涵盖：
