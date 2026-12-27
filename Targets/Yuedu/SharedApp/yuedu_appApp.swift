@@ -36,7 +36,7 @@ private final class LibraryLaunch: ObservableObject {
 
 struct yuedu_appApp: App {
     @UIApplicationDelegateAdaptor(RSSAppNotificationDelegate.self) private var rssNotificationDelegate
-    @StateObject private var launch = LibraryLaunch()
+    @StateObject private var launch: LibraryLaunch
 
     @StateObject private var bookSourceDeepLinkHandler = BookSourceDeepLinkHandler()
     @Environment(\.scenePhase) private var scenePhase
@@ -190,6 +190,11 @@ struct yuedu_appApp: App {
             LegacyCustomExplorePages.seedForTesting()
         }
         #endif
+        // Start the asynchronous library read only after launch-time storage migration and
+        // DEBUG test seeds have completed. `@StateObject` initialization runs before `init()`;
+        // constructing `LibraryLaunch` in the property declaration made `openForLaunch()` race
+        // `-seed-shelf` and read an empty shelf.
+        _launch = StateObject(wrappedValue: LibraryLaunch())
         // First launch only, and only once the library is read: the read runs off the main
         // thread now, and evaluating `sources` here used to read the whole file inline on
         // every launch just to pass an argument that is ignored after the first.

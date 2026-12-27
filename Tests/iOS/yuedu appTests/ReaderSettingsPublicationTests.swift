@@ -28,45 +28,17 @@ final class ReaderSettingsPublicationTests: XCTestCase {
         recorder.cancel()
     }
 
-    func testRemoteChangeSupersedesPendingLocalWritebackWithoutEcho() async {
-        let settings = GlobalSettings.shared
-        let original = ReaderPreferences.current()
-        defer { original.apply() }
-        original.apply()
-        // This edit has already entered the existing slider debounce when sync arrives.
-        ReaderConfig.shared.fontSize = CGFloat(original.readerFontSize + 1)
-        var remote = original
-        remote.readerFontSize += 2
-        remote.readerHeaderTopPadding = (original.readerHeaderTopPadding ?? 0) + 5
-        let fontValues = ObservationRecorder { settings.readerFontSize }
-        let recorded = expectation(description: "远端字号应用后的观察值")
-        fontValues.onRecord = { value in
-            if value == remote.readerFontSize { recorded.fulfill() }
-        }
-        remote.apply()
-        await fulfillment(of: [recorded], timeout: 2)
-        fontValues.onRecord = nil
-        XCTAssertEqual(fontValues.values, [remote.readerFontSize])
-        XCTAssertEqual(ReaderConfig.shared.fontSize, CGFloat(remote.readerFontSize))
-        XCTAssertEqual(settings.readerHeaderTopPadding, remote.readerHeaderTopPadding)
-        let echo = ObservationRecorder { ReaderPreferences.current(settings: settings) }
-        // 覆盖既有120ms防抖窗口：断言没有回写事件，不靠延时猜测应用已稳定。
-        let noEcho = expectation(description: "远端应用不能触发本地回写")
-        noEcho.isInverted = true
-        echo.onRecord = { _ in noEcho.fulfill() }
-        await fulfillment(of: [noEcho], timeout: 0.3)
-        XCTAssertEqual(echo.changeCount, 0, "remote sync must not echo after the slider debounce")
-        XCTAssertEqual(fontValues.values, [remote.readerFontSize])
-        echo.cancel()
-        fontValues.cancel()
-    }
-
     func testUserEditStillWritesBackAfterRemoteSync() {
         let settings = GlobalSettings.shared
+        let originalFontSize = settings.readerFontSize
         let original = ReaderPreferences.current()
-        defer { original.apply() }
+        defer {
+            settings.readerFontSize = originalFontSize
+            ReaderConfig.shared.syncFromGlobalSettings()
+            original.apply()
+        }
         original.apply()
-        let expected = original.readerFontSize + 1
+        let expected = originalFontSize + 1
         ReaderConfig.shared.fontSize = CGFloat(expected)
         // The write-back is debounced; run the main loop until it lands, up to 2 s.
         let deadline = Date(timeIntervalSinceNow: 2)

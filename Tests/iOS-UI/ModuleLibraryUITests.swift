@@ -285,8 +285,8 @@ final class ModuleLibraryUITests: XCTestCase {
         for _ in 0..<6 where !network.isHittable { app.swipeUp() }
         network.tap()
         let sources = app.buttons["network.metadataFillSources"].firstMatch
+        for _ in 0..<6 where !(sources.exists && sources.isHittable) { app.swipeUp() }
         XCTAssertTrue(sources.waitForExistence(timeout: 5), app.debugDescription)
-        for _ in 0..<6 where !sources.isHittable { app.swipeUp() }
         sources.tap()
 
         let bookSources = app.switches["metadataFill.place.bookSources"].firstMatch

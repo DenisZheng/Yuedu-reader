@@ -293,6 +293,7 @@ class JSCoreEngine {
     /// Book source object injected as `source` in JS — set this before evaluating rule scripts.
     var bookSource: BookSource? {
         didSet {
+            clearResolvedHeaderCache()
             onJSQueue {
                 guard let src = bookSource else {
                     sourceBridge = LegadoSourceBridge(
@@ -320,6 +321,7 @@ class JSCoreEngine {
 
     // 缓存源声明的头；应用的缺省 UA 不属于源配置。
     private var declaredHeaderCache: [String: String]?
+    private var declaredHeaderIsStatic = false
     private var resolvedHeaderLoginInfoRevision: UInt64?
     private let resolvedHeaderCacheLock = NSLock()
     private var resolvingHeaderGeneration: UInt64?
@@ -356,6 +358,18 @@ class JSCoreEngine {
         // Every request reads its headers on the JS thread instead — `ajaxAll` resolves them
         // before it fans out, and the AnalyzeUrl handler while it builds each request
         // (`PreparedSourceRequest`).
+        // 静态 JSON 请求头不依赖 JS 运行时状态，缓存命中后无需等待忙碌的 JS 队列；
+        // 动态 `<js>`/`@js:` 规则保持每次请求在 JS 队列上求值（`HeaderRulePerRequestTests`）。
+        let initialRevision = currentLoginInfoRevision()
+        resolvedHeaderCacheLock.lock()
+        if declaredHeaderIsStatic,
+           let cached = declaredHeaderCache,
+           resolvedHeaderLoginInfoRevision == initialRevision {
+            let hasBookSource = bookSource != nil
+            resolvedHeaderCacheLock.unlock()
+            return includesLegadoDefaultUserAgent && hasBookSource ? BookSource.withLegadoUserAgent(cached) : cached
+        }
+        resolvedHeaderCacheLock.unlock()
         let work = { [self] () -> [String: String] in
             let currentRevision = currentLoginInfoRevision()
             let currentGeneration = withQueueLock { generation }
@@ -376,12 +390,16 @@ class JSCoreEngine {
                 resolvedHeaderCacheLock.unlock()
             }
             let source = bookSource
+            let isStaticHeader = source.map {
+                Self.headerJSScript($0.header.trimmingCharacters(in: .whitespacesAndNewlines)) == nil
+            } ?? true
             let declared = source.map { parseHeaders($0.header) } ?? [:]
             let legacy = source == nil ? declared : BookSource.withLegadoUserAgent(declared)
             withQueueLock {
                 guard generation == currentGeneration else { return }
                 resolvedHeaderCacheLock.lock()
                 declaredHeaderCache = declared
+                declaredHeaderIsStatic = isStaticHeader
                 resolvedHeaderLoginInfoRevision = currentRevision
                 resolvedHeaderCacheLock.unlock()
                 headerSnapshot?.store(legacy)
@@ -417,6 +435,7 @@ class JSCoreEngine {
     private func clearResolvedHeaderCache() {
         resolvedHeaderCacheLock.lock()
         declaredHeaderCache = nil
+        declaredHeaderIsStatic = false
         resolvedHeaderLoginInfoRevision = nil
         resolvingHeaderGeneration = nil
         resolvedHeaderCacheLock.unlock()

@@ -727,6 +727,7 @@ struct ReaderBackgroundBindingTests {
         let fixture = Fixture(settings)
         defer { fixture.restore() }
 
+        let fontSize = settings.readerFontSize
         let theme = AppearanceCustomTheme(name: "Kept", backgroundHex: 0xFFFFFF, textHex: 0, barHex: 0xFFFFFF,
                                           accentHex: 0x123456, dialogueHex: 0)
         settings.customAppearanceThemes.append(theme)
@@ -740,7 +741,6 @@ struct ReaderBackgroundBindingTests {
         var edited = AppearanceThemePreset.classic.customCopy(name: "默認")
         edited.accentHex = 0x00AA00
         settings.appearanceBuiltInThemeColors = [AppearanceThemePreset.classicID: edited]
-        let fontSize = settings.readerFontSize
 
         settings.resetAppearanceToDefault()
         #expect(settings.appearanceBuiltInThemeColors.isEmpty)

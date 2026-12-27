@@ -845,7 +845,20 @@ class ModernParserBridge {
                     if requestExecutor.cookieJarEnabled != nil {
                         (data, response) = try await requestExecutor.data(for: request)
                     } else {
-                        (data, response) = try await BoundedResponseLoader.load(request, session: requestSession, transport: "jsRuntime")
+                        let byteLimit = LegadoBinaryDownload.byteLimit(for: request)
+                        let redirect: (@Sendable (URL) -> Bool)?
+                        if LegadoRedirectPolicy.refusesRedirects(request) {
+                            redirect = { _ in false }
+                        } else {
+                            redirect = nil
+                        }
+                        (data, response) = try await BoundedResponseLoader.load(
+                            request,
+                            session: requestSession,
+                            limit: byteLimit,
+                            redirect: redirect,
+                            transport: "jsRuntime"
+                        )
                     }
                     let result = LegadoHTTPResult.make(request: request, data: data, response: response, declaredCharset: declaredCharset)
                     pending.deliver(NetworkResponse(statusCode: result.statusCode, transportError: nil, responseResult: result, body: result.body))

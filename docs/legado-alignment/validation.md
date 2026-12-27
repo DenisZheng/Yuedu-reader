@@ -60,6 +60,32 @@ Unit 的 68 项失败和 UI-A 的 76 项失败没有被改成“通过”。从�
 
 本次没有生产源码改动；回归产物和日志均在 `.artifacts/full-regression-a6bccfe/`。验证记录提交后，回滚只需撤销本地验证记录提交，不触碰应用数据或签名配置。
 
+### a6bccfef 后续归因与定向修复（2026-12-27）
+
+对 `f03732ba..a6bccfef` 改动范围、`upstream-selected-validation.yml` 的 45 个定向回归目标，以及上述 68 条 Unit / 76 条 UI-A 失败逐项比对后，确认合入分支本身不需要作废，并完成以下最小修复与定向验证：
+
+1. **修复二进制音频下载响应上限误限为 8 MiB**：`Modules/Core/RuleEngine/ModernParser/ModernParserBridge.swift` 的 `jsRuntime` 网络分支改用 `LegadoBinaryDownload.byteLimit(for: request)` 与 `LegadoRedirectPolicy.refusesRedirects(request)`，恢复 `type:hex` 大音频请求（最高 32 MiB）与重定向拒绝策略。
+2. **修复静态 JSON 请求头等待忙碌 JS 队列**：`Modules/Core/RuleEngine/ModernParser/JS/JSCoreEngine.swift` 为纯静态 JSON `header`（不含 `<js>` / `@js:`）恢复锁内缓存快路径并在 `bookSource.didSet` 清空缓存；动态 JS 请求头规则仍每次在 JS 队列求值，保持 `HeaderRulePerRequestTests` 契约。
+3. **修复 DEBUG `-seed-shelf` 启动竞态与跨沙盒路径**：`Targets/Yuedu/SharedApp/yuedu_appApp.swift` 将 `LibraryLaunch()` 延后到存储迁移与 DEBUG seed 之后初始化；`Modules/Services/LibraryStore/BookStore+TestSeed.swift` 将 `-shelf-test-dir` 仅作隔离标识，写入 App 自身临时目录。
+4. **修复 3 处过时/时序测试断言（不改产品行为）**：
+   - `Tests/iOS-UI/ModuleLibraryUITests.swift`：`testModuleInMetadataFillSources` 先按 `!(sources.exists && sources.isHittable)` 上滑再断言 `network.metadataFillSources` 存在，适配 iOS 26/27 `Form` 底部 Section 懒加载。
+   - `Tests/iOS/yuedu appTests/ReaderSettingsPublicationTests.swift`：同步上游 `c25ed481` 清理过时的 `testRemoteChangeSupersedesPendingLocalWritebackWithoutEcho`（`ReaderPreferences.apply()` 仅应用简繁转换，不再覆盖字号），并在 `testUserEditStillWritesBackAfterRemoteSync` 结束后恢复字号。
+   - `Tests/iOS/yuedu appTests/ReaderBackgroundBindingTests.swift`：`resettingTheAppearanceKeepsThemesAndReading` 改为在切入自定义主题前记录用户原有 `fontSize`，准确验证 `resetAppearanceToDefault()` 恢复原有阅读字号。
+5. **验证环境区分与前台唤起**：在当前机器的 Xcode 27.2（27B52）下，通过 `/Applications/Xcode.app/Contents/Applications/DeviceHub.app` 将专用 iOS 27.2 模拟器带至前台，使 RSS WebKit bridge 生产安全门正常放行（未放宽任何安全检查）；UI 复测在专用 iOS 26.2 模拟器（`B8F2551D-9AF8-4F94-B176-4474D1ECE199`）运行，避开 iOS 27.2 模拟器 XCUITest 无障碍树缺陷。
+
+**定向验证结果（均基于同一次 `Reader-Fork-Dev` Debug 增量构建，`** TEST BUILD SUCCEEDED **`）**：
+
+- iOS 27.2 重点 Unit 复测 1（`.artifacts/full-regression-a6bccfe/targeted-verify-final/`）：`BinaryResponseTimingTests`、`BookSourceRowEntriesTests`、`FolderSyncLibraryAdapterTests`、`FolderSyncTransportTests`、`SourceWebLoginCookiesTests`、`SourceKeyValueStoreTests`、`RSSSharedBridgeTests`、`RSSRuntimeIntegrationTests`、`RSSCookieAuthorizationTests`、`AuthAndICloudConfigurationTests` 共 **101/101 通过**（0 失败、0 跳过）。
+- iOS 27.2 重点 Unit 复测 2（`DeviceHub.app` 前台，`.artifacts/full-regression-a6bccfe/targeted-verify-5/`）：`ReaderSettingsPublicationTests`、`ReaderBackgroundBindingTests`、`ModernParserBridgeExploreTests/cachedSourceHeadersDoNotWaitForJSQueue()`、`HeaderRulePerRequestTests`、`ParsedHeadersMainThreadTests`、`RSSNativeWebFlowTests`、`RSSWebNavigationTests`、`RSSBrowserSessionTests`、`RSSWebImageTests` 共 **70/70 通过**（0 失败、0 跳过）。
+- iOS 27.2 推送前复核（`.artifacts/full-regression-a6bccfe/targeted-verify-prepush/`）：`SourceWebLoginCookiesTests`、`RSSSharedBridgeTests` 共 **31/31 通过**（0 失败、0 跳过）。
+- iOS 26.2 定向 UI 复测（`.artifacts/full-regression-a6bccfe/targeted-verify-ui/`、`targeted-verify-ui-2/`、`producer-seed-probe/clean-build/`）：
+  - `ModuleLibraryUITests/testModuleInMetadataFillSources`：1/1 通过（配套 `scripts/module_library_fixture.py`）。
+  - `SearchSourceScopeSheetUITests/testConfirmStaysWhileSearchingSources`：1/1 通过。
+  - `BookshelfGroupsUITests/testAllFoldsEachGroupIntoOneFolder`：1/1 通过。
+- 至此，`upstream-selected-validation.yml` 中针对本轮上游合入的 **45/45 个定向回归目标已全部在本机实测通过**。
+
+**回滚方式**：撤销 `local/full-regression-a6bccfe` 上的本轮修复提交即可回到 `f09124a9`，不涉及数据迁移或签名修改。
+
 ## 隐私保护、RSS 日期解析与审查修复回归（2026-12-13）
 
 基于 `0889179d` 修复两轮双轴代码审查报告的全部阻断项与规范问题，涵盖：

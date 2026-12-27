@@ -5,11 +5,17 @@ import Foundation
 /// 写入隔离目录，不覆盖默认用户书架。ungrouped为12本未分组书；grouped再增加两个
 /// 各含2本书的分组，让“全部”页以两个文件夹开头。测试只滑动和操作菜单，不打开正文。
 enum BookStoreTestSeed {
-    /// 只接受UI测试显式提供的隔离目录；不覆盖模拟器已有书架。
+    /// UI test runner and the app have different sandbox temporary directories. The runner
+    /// passes its path only as an isolation token; the app owns the actual file location.
     static var metadataFile: URL? {
         let arguments = ProcessInfo.processInfo.arguments
         guard let index = arguments.firstIndex(of: "-shelf-test-dir"), arguments.indices.contains(index + 1) else { return nil }
-        return URL(fileURLWithPath: arguments[index + 1], isDirectory: true).appendingPathComponent("books_meta.json")
+        let raw = arguments[index + 1]
+        let token = URL(fileURLWithPath: raw).pathComponents.suffix(2).joined(separator: "-")
+        guard !token.isEmpty else { return nil }
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("YueduShelfTest-\(token)", isDirectory: true)
+            .appendingPathComponent("books_meta.json")
     }
 
     static func writeShelf(_ layout: String) {
