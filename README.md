@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6">
-    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.6-2ea44f?logo=github" alt="GitHub Release 3.0.6">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.7-2ea44f?logo=github" alt="GitHub Release 3.0.7">
   </a>
   <img src="https://img.shields.io/badge/iOS-17.0%2B-000000?logo=apple" alt="iOS 17.0+">
   <img src="https://img.shields.io/badge/Swift-6-orange?logo=swift" alt="Swift 6">
@@ -40,15 +40,15 @@ LegadoPro 面向习惯使用中文网络书源的阅读用户，将本地阅读�
 | **本地阅读** | EPUB、MOBI / AZW3、PDF、TXT、Markdown、CBZ 漫画与有声书 |
 | **阅读体验** | CoreText 原生渲染、中文竖排、主题、书签、高亮、笔记、全书搜索与语音朗读 |
 | **隐私管理** | 搜索与阅读历史控制、私密书源和分组、临时隐私模式、生物识别锁及后台预览遮罩 |
-| **书库与同步** | 本地书库、WebDAV、OPDS、Calibre；当前版本暂停 iCloud 同步 |
+| **书库与同步** | 本地书库、WebDAV、OPDS、Calibre；通过系统「文件」选择文件夹，可手动备份和恢复本地 TXT、普通 EPUB 书库快照（可选 iCloud Drive）；CloudKit 自动同步仍暂停 |
 
 ## 下载
 
-**当前版本：LegadoPro 3.0.6（构建号 11）**
+**当前版本：LegadoPro 3.0.7（构建号 12）**
 
-- [GitHub Release 与更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6)
-- [下载未签名 IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.6/LegadoPro-unsigned.ipa)
-- [下载 SHA-256 校验文件](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.6/LegadoPro-unsigned.ipa.sha256)
+- [GitHub Release 与更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)
+- [下载未签名 IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.7/LegadoPro-unsigned.ipa)
+- [下载 SHA-256 校验文件](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.7/LegadoPro-unsigned.ipa.sha256)
 
 当前 Release 提供未签名 IPA。安装到 iPhone/iPad 前需要使用自己的证书和 provisioning profile 完成签名；它不是可直接安装的 App Store、Ad Hoc 或 TestFlight 包。下载后可在文件所在目录运行：
 
@@ -61,9 +61,11 @@ shasum -a 256 -c LegadoPro-unsigned.ipa.sha256
 - **[简体中文完整说明](README.zh-Hans.md)**：功能细节、构建方法、书源指南和开发文档。
 - [繁體中文說明](README.zh-Hant.md)
 - [项目当前状态与验证范围](docs/legado-alignment/STATUS.md)
+- [3.0.7 更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)
 - [3.0.6 更新说明](docs/release-notes/legadopro-3.0.6.md)
 - [Legado 书源使用指南](docs/book-source/quickstart.zh-Hans.md)
 - [RSS 与功能对齐文档](docs/legado-alignment/implementation-plan.md)
+- [iCloud Drive 文件夹快照说明](docs/icloud-drive-folder-sync.md)
 - [手动构建未签名 IPA](docs/manual-ipa-build.md)
 
 ## 构建

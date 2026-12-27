@@ -1,6 +1,6 @@
 # Yuedu
 
-> 此倉庫是基於 Yuedu Reader 的獨立、非官方 iOS Fork **LegadoPro**。[3.0.6（11）更新說明](docs/release-notes/legadopro-3.0.6.md)涵蓋 RSS 日期解析與來源內排序、搜尋／閱讀歷史隱私控制、私密來源與群組、暫時隱私模式及生物辨識鎖。當前版本暫停 iCloud；本 Fork 的未簽名 IPA 請從 [GitHub Release](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6) 取得，安裝前需要自行簽名。驗證範圍見[專案目前狀態](docs/legado-alignment/STATUS.md)。
+> 此倉庫是基於 Yuedu Reader 的獨立、非官方 iOS Fork **LegadoPro**。[3.0.6（11）更新說明](docs/release-notes/legadopro-3.0.6.md)涵蓋 RSS 日期解析與來源內排序、搜尋／閱讀歷史隱私控制、私密來源與群組、暫時隱私模式及生物辨識鎖。[3.0.7（12）更新說明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)：新增透過系統「檔案」選擇資料夾的本地 TXT、一般 EPUB 手動快照備份與還原（可選 iCloud Drive），無需 iCloud 私有容器 entitlement；CloudKit 自動同步仍暫停。本 Fork 的未簽名 IPA 請從 [GitHub Release](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7) 取得，安裝前需要自行簽名。驗證範圍見[專案目前狀態](docs/legado-alignment/STATUS.md)。
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.6">
-    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.6-2ea44f?logo=github" alt="GitHub Release 3.0.6">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.7-2ea44f?logo=github" alt="GitHub Release 3.0.7">
   </a>
   <a href="https://iosdevweekly.com/issues/751">
     <img src="https://img.shields.io/badge/iOS%20Dev%20Weekly-%23751%20收錄-FF6600" alt="獲 iOS Dev Weekly #751 收錄">
@@ -39,7 +39,7 @@ Yuedu 是一個專注於高品質本地與開放閱讀體驗的開源閱讀應�
 | **內容** | 本地書庫 · WebDAV · OPDS · Calibre · RSS · 來源配置（Legado 格式，含影片） · 模組 · 公有領域書庫（古騰堡計畫、青空文庫） |
 | **探索** | 自己編排的探索首頁 · 一次搜尋書架、來源配置、遠端書庫與模組 · 每部作品一頁作品詳情 · AI 推薦 |
 | **閱讀** | 直排 · 全書搜尋 · 語音朗讀 · 主題與主題包 · 高亮與筆記 · 書籤 |
-| **更多** | 閱讀統計 · iCloud 同步 · 小工具 · iPad 與 iPhone 橫向 |
+| **更多** | 閱讀統計 · WebDAV 同步 · 資料夾手動快照（可選 iCloud Drive） · 小工具 · iPad 與 iPhone 橫向 |
 
 ## 為什麼用 CoreText，而非 WebView
 
@@ -56,7 +56,7 @@ Parsers (EPUB / MOBI → EPUB / PDF / TXT / Markdown / CBZ / RSS / Audio)
   ↓
 Content (Local · Sources · Modules · OPDS / WebDAV / Calibre)
   ↓
-Storage (local-first) · Sync (iCloud / WebDAV)
+Storage (local-first) · Sync (WebDAV / manual Files snapshots; CloudKit paused)
 ```
 
 ## 資料夾結構
@@ -85,7 +85,7 @@ cd Yuedu-reader
 open Yuedu-Reader.xcodeproj
 ```
 
-選擇 `Reader-Fork-Dev` scheme 與可用模擬器。Fork 不再需要 `GoogleService-Info.plist`、Google/Firebase 帳號或購買權益；實機安裝、iCloud/App Group 仍需自己的簽章設定，不可用時不阻止本地閱讀。
+選擇 `Reader-Fork-Dev` scheme 與可用模擬器。Fork 不再需要 `GoogleService-Info.plist`、Google/Firebase 帳號或購買權益；實機安裝與 App Group 仍取決於自己的簽章設定，App Group 不可用時不阻止本地閱讀；資料夾快照透過使用者選擇目錄授權，無需 iCloud 私有容器 entitlement。
 
 六個內建JSON模組與青空/Project Gutenberg公共書庫預設停用，不自動發起首頁或搜尋請求；仍可在設定→模組手動啟用，見[預設模組策略](docs/legado-alignment/builtin-modules-defaults.md)。公開重新散布必須使用不同的 App 名稱、圖示與品牌素材，不得暗示原版或青空文庫認可。以下 App Store 介紹保留原版背景，不代表本 Fork 收費或已獲發布批准。
 
@@ -100,7 +100,7 @@ open Yuedu-Reader.xcodeproj
 - **來源配置（Legado 格式）指南：** [繁體中文總覽](docs/book-source/quickstart.zh-Hant.md) · [規則語法速查](docs/book-source/rule-syntax.zh-Hant.md) · [與 Legado 的差異](docs/book-source/legado-differences.zh-Hant.md) · [常見症狀對照表](docs/book-source/troubleshooting.zh-Hant.md) — 匯入、五階段驗證、規則調試器、語法速查、與 Legado 的差異、症狀→解法對照。
 - **模組：** [模組開發文件](docs/modules/README.md) — 清單、搜尋、ISBN 補資料與在 App 內閱讀背後的 JSON 格式。內建官方模組用的是同一種格式，也可以直接當範例看。
 - **電量 SVG 模板：** [繁體中文](docs/reader-overlay/BatterySVG.zh-Hant.md) · [简体中文](docs/reader-overlay/BatterySVG.zh-Hans.md) · [English](docs/reader-overlay/BatterySVG.en.md) — 模板格式、動態標記、支援的 SVG 子集與匯入疑難排解。
-- **更新日誌：** [3.0.1](docs/release-notes/3.0.1.md) · [3.0.0](docs/release-notes/3.0.0.md)
+- **更新日誌：** [3.0.7](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7) · [3.0.6](docs/release-notes/legadopro-3.0.6.md) · [3.0.1](docs/release-notes/3.0.1.md) · [3.0.0](docs/release-notes/3.0.0.md)
 
 ### 開發者參考
 
