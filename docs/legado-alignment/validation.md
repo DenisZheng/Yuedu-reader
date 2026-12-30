@@ -2621,3 +2621,38 @@ git diff --check e8412a8c..HEAD
 ```
 
 五种语言 `Localizable.strings` 共 4549 个键，检查通过。未实测 iOS 17 的菜单关闭顺序、iPad、真机翻页内存峰值或真实 AI、WebDAV 服务。模拟器结果不代替这些验证。回退时按相反顺序撤回本节所列本地改动，无需更改核心依赖或迁移书库。
+
+## 书源管理与 RSS 测活交互
+
+基点 `a4a1113b3`。书源管理参考上游 `8868afb56`、`55b2d9fc3` 和 `ce5e023c4`，保留反选、私密源和分组。RSS 继续使用原生 List 和现有测活服务。浏览时检查当前列表，选择时只检查已选项，确认后才发起请求。环境为 Xcode 27.2、iOS 27.2 专用 iPhone 18 Pro Max 模拟器，Debug，临时书源和本机 HTTP 响应器。
+
+- `source-ui-1.log`：`Test run with 55 tests in 4 suites passed`，覆盖选择、列表复用、书源和私密分组。组合命令在界面测试期间达到 420 秒上限，未取得整体成功结论。单独重跑 `source-ui-2.log`：`Executed 2 tests, with 0 failures`、`** TEST SUCCEEDED **`，验证选择、反选、批量停用、搜索中进入与退出选择、首次验证。
+- `source-rss-ui-1.log`：`Test run with 25 tests in 3 suites passed`，`Executed 4 tests, with 0 failures`、`** TEST SUCCEEDED **`。浏览时确认 3 个源，单选后只确认 1 个；取消确认、退出重选、跨分类和按 HTTP 结果筛选、确认删除及重启持久化通过。当前分组的两个 404 源删除后，其他分组的 404 和返回 423、503 的源保留。
+- `ruby scripts/check_localizations.rb`：5 种语言 4550 个键。日志目录 `.artifacts/intake-20261230/`。未实测 iOS 17 菜单、iPad 和真实外网源。
+
+复现时单独运行 `python3 -I scripts/rss_rule_opening_fixture.py`，将输出端口填入 `fixture_port`，`dest` 使用专用模拟器的 UDID。按以下选择器串行执行：
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="id=${dest:?}" TEST_RUNNER_RSS_RULE_OPENING_FIXTURE_PORT="${fixture_port:?}"
+run_group() {
+  local selectors=() name
+  for name in "$@"; do selectors+=("-only-testing:yuedu app$name"); done
+  bash scripts/xctest.sh -t 600 -- -jobs 5 -configuration Debug -onlyUsePackageVersionsFromResolvedFile "${selectors[@]}"
+}
+run_group Tests/BookSourceManagementModelTests \
+  Tests/BookSourceStoreTests \
+  Tests/PrivateSourcePrivacyTests \
+  Tests/HostedCollectionListTests
+run_group UITests/BookSourceManagementUITests/testSelectionModeActsOnTheSelection \
+  UITests/BookSourceManagementUITests/testValidationOptionsCountTheSourcesOnFirstOpen
+run_group Tests/RSSSourceBrowseTests \
+  Tests/RSSSourceHealthCheckerTests \
+  Tests/RSSSourceManagementTests \
+  UITests/RSSSourceHomeUITests/testAvailabilityCheckAndConfirmation \
+  UITests/RSSSourceHomeUITests/testHealthResultPagesOnlySelectAndDeleteCurrentPage \
+  UITests/RSSSourceHomeUITests/testMultiselectCancelDeleteAndDeleteAll \
+  UITests/RSSSourceHomeUITests/testSelectAndDeleteOnlyHTTP404InCurrentGroup
+```
+
+回退：以 `a4a1113b3` 为对照，成组撤回本次管理页、共享列表、分组操作及配套测试、文案与说明，不需要迁移存储数据。

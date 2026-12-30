@@ -122,6 +122,7 @@
 "匹配" = "Match";
 "匹配模式" = "Pattern";
 "反選" = "Invert Selection";
+"已啟用 %1$d / %2$d · 支援發現 %3$d" = "%1$d / %2$d enabled · %3$d support Discover";
 "反饋" = "feedback";
 "跟隨系統語言。可在「設定 → %@ → 語言」單獨設定" = "Follows your system language. To choose a different one, go to Settings > %@ > Language.";
 "取消" = "Cancel";

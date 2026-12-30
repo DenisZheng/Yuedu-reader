@@ -9,13 +9,19 @@ struct RSSSourceSelection {
         else if visible.isSubset(of: ids) { ids.subtract(visible) }
         else { ids.formUnion(visible) }
     }
-    mutating func invert(_ visible: Set<String>) { ids = visible.subtracting(ids) }
+    mutating func invert(_ visible: Set<String>, onlyPage: Bool = false) {
+        if onlyPage { ids = visible.subtracting(ids) }
+        else { ids.formSymmetricDifference(visible) }
+    }
 }
 
 /// 原生 List 多选，沿用 RSSStore 的批量删除和请求失效合同。
 struct RSSSourceManagementView: View {
     @ObservedObject var store: RSSStore
     @State private var selection = RSSSourceSelection()
+    @State private var isSelecting = false
+    @State private var showsMenuChooser = false
+    @State private var menuSequence = DismissalSequencedPresentation<MenuAction>()
     @State private var group = RSSSourceBrowse.allGroups
     @State private var query = ""
     @State private var resultFilter: RSSManagementPages.Kind?
@@ -42,7 +48,7 @@ struct RSSSourceManagementView: View {
     }
 
     private var allSelectedAreDirectlyPrivate: Bool {
-        let ids = selectedForDeletion
+        let ids = selectedIDs
         guard !ids.isEmpty else { return false }
         let privateIDs = PrivacySettingsStore.shared.privateRSSSourceIDSet
         return ids.isSubset(of: privateIDs)
@@ -52,7 +58,7 @@ struct RSSSourceManagementView: View {
         let privacy = PrivacySettingsStore.shared
         let _ = privacy.revision
         let visible = visiblePage
-        List(selection: $selection.ids) {
+        List(selection: isSelecting ? $selection.ids : nil) {
             Section {
                 RSSSourceGroupPicker(folders: store.orderedFolders(), selection: $group)
                     .selectionDisabled()
@@ -99,7 +105,7 @@ struct RSSSourceManagementView: View {
                 if selectionInvalidated {
                     Text(localized("列表已變更，請重新選取")).dsSectionFooter()
                 }
-                if resultFilter == nil {
+                if isSelecting && resultFilter == nil {
                     Text(localized("全選只選取目前列表；跨分類選取會保留。")).dsSectionFooter()
                 } else if resultFilter?.isFailure == true {
                     Text(localized("一次驗證失敗不代表永久失效。")).dsSectionFooter()
@@ -119,55 +125,37 @@ struct RSSSourceManagementView: View {
                 .allowsHitTesting(false)
             }
         }
-        .environment(\.editMode, .constant(.active))
-        .navigationTitle(localized("管理訂閱源"))
+        .listStyle(.insetGrouped)
+        .environment(\.editMode, .constant(isSelecting ? .active : .inactive))
+        .navigationTitle(isSelecting
+            ? String(format: localized("已選 %d 個"), selection.ids.count)
+            : localized("管理訂閱源"))
         .toolbarTitleDisplayMode(.inline)
         .themedAppSurface(for: .rss)
         .searchable(text: $query, prompt: localized("搜尋訂閱源"))
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    selection.toggleAll(visiblePage.ids, onlyPage: resultFilter != nil)
-                    selectionInvalidated = false
-                } label: {
-                    Text(localized(!visible.ids.isEmpty && visible.ids.isSubset(of: selection.ids) ? "取消全選" : "全選"))
+        .keepsToolbarWhileSearching(isSelecting)
+        .hidesRootTabBar(isSelecting)
+        .toolbar { managementToolbar }
+        .safeAreaInset(edge: .bottom) {
+            if checker.isRunning {
+                HStack(spacing: DSSpacing.md) {
+                    ProgressView(value: Double(checker.completed), total: Double(max(checker.total, 1))) {
+                        Text(String(format: localized("已驗證 %1$d／%2$d"), checker.completed, checker.total))
+                    }
+                    Button(localized("取消驗證")) { checker.cancel() }
                 }
-                .disabled(visible.rows.isEmpty)
-                .accessibilityIdentifier("rss.manage.selectAll")
+                .padding(DSSpacing.lg)
+                .background(.bar)
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: DSSpacing.sm) {
-                if checker.isRunning {
-                    ProgressView(value: Double(checker.completed), total: Double(max(checker.total, 1)))
-                        .accessibilityLabel(localized("驗證進度"))
+        .sheet(isPresented: $showsMenuChooser, onDismiss: {
+            if let action = menuSequence.consumeAfterDismissal() { perform(action) }
+        }) {
+            AdaptiveSheetContainer(maxWidth: DSLayout.readableCompactWidth) {
+                DismissalSequencedActionChooser(title: localized("更多"), actions: menuActions) {
+                    menuSequence.select($0)
                 }
-                Text(String(format: localized("已選 %d 個"), selection.ids.count))
-                    .font(DSFont.caption).foregroundStyle(DSColor.textSecondary)
-                HStack {
-                    if checker.isRunning {
-                        Button(localized("取消驗證")) { checker.cancel() }
-                    } else {
-                        Button(localized("驗證活性")) {
-                            guard !isLoadingSources else { return }
-                            let selected = selectedForDeletion
-                            let ids = selected.isEmpty ? visiblePage.ids : selected
-                            if !ids.isEmpty { checkIDs = ids }
-                        }
-                        .disabled(isLoadingSources || (visible.rows.isEmpty && selection.ids.isEmpty))
-                        .accessibilityIdentifier("rss.manage.check")
-                    }
-                    Spacer()
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: DSSpacing.sm) { selectionActions }
-                        VStack(alignment: .trailing, spacing: DSSpacing.sm) { selectionActions }
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
             }
-            .padding(DSSpacing.lg)
-            .background(DSColor.surface)
         }
         .alert(localized("刪除訂閱源"), isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } })) {
             Button(localized("刪除"), role: .destructive, action: deleteSelected)
@@ -190,6 +178,7 @@ struct RSSSourceManagementView: View {
             }
             Button(localized("取消"), role: .cancel) { checkIDs = nil }
         } message: {
+            Text(String(format: localized("%d 個訂閱源"), checkIDs?.count ?? 0))
             Text(localized("驗證會請求各源的啟動頁或首個分類列表，不抓取文章正文或載入媒體子資源。源腳本可能更新登入或變數；空列表和需互動會分開標示，網頁可達不代表影片可播。"))
         }
         .task(id: managementKey) { await rebuildPages(for: managementKey) }
@@ -200,37 +189,133 @@ struct RSSSourceManagementView: View {
         .onDisappear { checker.cancel() }
     }
 
-    private var selectedForDeletion: Set<String> {
+    private var selectedIDs: Set<String> {
         resultFilter == nil ? selection.ids : selection.ids.intersection(visiblePage.ids)
     }
 
-    @ViewBuilder private var selectionActions: some View {
-        Button(allSelectedAreDirectlyPrivate ? localized("取消私密") : localized("設為私密")) {
-            guard !isLoadingSources else { return }
-            let ids = Array(selectedForDeletion)
+    private var checkTargets: Set<String> { isSelecting ? selectedIDs : visiblePage.ids }
+
+    private func endSelection() {
+        isSelecting = false
+        selection.ids.removeAll()
+        selectionInvalidated = false
+    }
+
+    @ToolbarContentBuilder private var managementToolbar: some ToolbarContent {
+        if isSelecting {
+            ToolbarItem(placement: .topBarTrailing) {
+                let visible = visiblePage.ids
+                Button(localized(!visible.isEmpty && visible.isSubset(of: selection.ids) ? "全不選" : "全選")) {
+                    selection.toggleAll(visiblePage.ids, onlyPage: resultFilter != nil)
+                    selectionInvalidated = false
+                }
+                .disabled(visible.isEmpty)
+                .accessibilityIdentifier("rss.manage.selectAll")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: endSelection) {
+                    Label(localized("完成"), systemImage: "checkmark")
+                }
+                .accessibilityIdentifier("rss.manage.done")
+            }
+            ToolbarItemGroup(placement: .bottomBar) {
+                Button(role: .destructive) {
+                    let ids = selectedIDs
+                    guard !isLoadingSources, !ids.isEmpty else { return }
+                    pendingDeletion = .init(ids: ids, resultFilter: resultFilter, key: resultFilter == nil ? nil : managementKey)
+                } label: {
+                    Label(localized("刪除"), systemImage: "trash")
+                }
+                .disabled(isLoadingSources || selectedIDs.isEmpty)
+                .accessibilityIdentifier("rss.manage.delete")
+                Spacer()
+                Button(localized("反選")) {
+                    guard !isLoadingSources else { return }
+                    selection.invert(visiblePage.ids, onlyPage: resultFilter != nil)
+                    selectionInvalidated = false
+                }
+                .disabled(visiblePage.rows.isEmpty)
+                .accessibilityIdentifier("rss.manage.invertSelection")
+                Spacer()
+                moreMenu.disabled(isLoadingSources || selectedIDs.isEmpty)
+            }
+        } else {
+            ToolbarItem(placement: .topBarTrailing) { moreMenu }
+        }
+    }
+
+    private enum MenuAction: String {
+        case select, check, togglePrivate
+    }
+
+    private var menuActions: [DismissalSequencedAction<MenuAction>] {
+        let check = DismissalSequencedAction(
+            route: MenuAction.check, title: localized("驗證活性"), systemImage: "stethoscope",
+            isEnabled: !checker.isRunning && !isLoadingSources && !checkTargets.isEmpty)
+        if isSelecting {
+            let isPrivate = allSelectedAreDirectlyPrivate
+            return [
+                check,
+                .init(route: .togglePrivate, title: localized(isPrivate ? "取消私密" : "設為私密"),
+                      systemImage: isPrivate ? "lock.open" : "lock.fill", isEnabled: !selectedIDs.isEmpty)
+            ]
+        }
+        return [
+            .init(route: .select, title: localized("選取"), systemImage: "checkmark.circle",
+                  isEnabled: !pages.libraryIDs.isEmpty),
+            check
+        ]
+    }
+
+    private var moreMenu: some View {
+        Group {
+            if MenuModalPresentationPolicy.requiresDismissalSequencedChooser {
+                Button {
+                    menuSequence.cancel()
+                    showsMenuChooser = true
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+            } else {
+                Menu {
+                    ForEach(menuActions) { action in
+                        Button { perform(action.route) } label: {
+                            Label(action.title, systemImage: action.systemImage)
+                        }
+                        .disabled(!action.isEnabled)
+                        .accessibilityIdentifier("rss.manage.\(action.route.rawValue)")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+            }
+        }
+        .accessibilityLabel(localized("更多"))
+        .accessibilityIdentifier("rss.manage.more")
+    }
+
+    private func perform(_ action: MenuAction) {
+        guard !isLoadingSources else { return }
+        switch action {
+        case .select:
+            isSelecting = true
+        case .check:
+            // 选择为空时不能退回整页测活。确认前冻结范围，启动时再次检查隐私锁。
+            guard !checker.isRunning else { return }
+            let targets = checkTargets
+            let privacy = PrivacySettingsStore.shared
+            let ids = Set(store.sources.lazy.filter {
+                targets.contains($0.id) && !privacy.isRSSSourceLocked($0)
+            }.map(\.id))
+            if !ids.isEmpty { checkIDs = ids }
+        case .togglePrivate:
+            let ids = Array(selectedIDs)
             guard !ids.isEmpty else { return }
             let nextPrivate = !allSelectedAreDirectlyPrivate
             Task {
                 await PrivacySettingsStore.shared.applyRSSSourcesPrivate(nextPrivate, sourceIDs: ids, store: store)
             }
         }
-        .disabled(isLoadingSources || selectedForDeletion.isEmpty)
-        .accessibilityIdentifier("rss.manage.togglePrivate")
-        Button(localized("反選")) {
-            guard !isLoadingSources else { return }
-            selection.invert(visiblePage.ids)
-            selectionInvalidated = false
-        }
-        .disabled(visiblePage.rows.isEmpty)
-        .accessibilityIdentifier("rss.manage.invertSelection")
-        Button(localized("刪除"), role: .destructive) {
-            guard !isLoadingSources else { return }
-            let ids = selectedForDeletion
-            guard !ids.isEmpty else { return }
-            pendingDeletion = .init(ids: ids, resultFilter: resultFilter, key: resultFilter == nil ? nil : managementKey)
-        }
-        .disabled(isLoadingSources || selection.ids.isEmpty)
-        .accessibilityIdentifier("rss.manage.delete")
     }
 
     private var resultPages: some View {
@@ -306,6 +391,7 @@ struct RSSSourceManagementView: View {
         if appliedKey?.revision != key.revision { checker.retainResults(for: sources) }
         pages = value
         selection.retain(resultFilter == nil ? value.libraryIDs : value.page(for: resultFilter).ids)
+        if value.libraryIDs.isEmpty { endSelection() }
         appliedKey = key
     }
 
@@ -364,6 +450,6 @@ private struct RSSManagementPages: Sendable {
     }
 }
 
-#Preview("订阅源结果页与多选维护") {
+#Preview("订阅源浏览与测活") {
     NavigationStack { RSSSourceManagementView(store: RSSStore.shared) }
 }

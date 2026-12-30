@@ -167,7 +167,7 @@ iPad 是同一個 iOS app 的原生自適應版，不是另一個 app root。共
 - 以實際 window size 自適應，不以裝置名稱推測空間；多工、Stage Manager、Split View 與旋轉都可能改變可用尺寸。
 - 延後切換到 compact 版型，直到目前版型真的無法維持可讀性與操作間距；不要只因單一 size class 或任意 breakpoint 過早縮減資訊。
 - iPhone 維持 compact/portrait 的底部 Tab Bar；iPad regular 使用系統 `TabView.sidebarAdaptable` 或 `NavigationSplitView` 等 HIG 原生容器，不自刻側欄。
-- 底部 Tab Bar 照 HIG 常駐：一般 push 進去的頁面、sheet、全螢幕、popover 都不收（使用者定，2026-10-15，推翻 2026-10-03 的「只在分頁根頁顯示」：收起的 Tab Bar 返回時會突然冒出來，SwiftUI `TabView` 沒有讓它跟著頁面一起滑走的做法——UIKit `hidesBottomBarWhenPushed` 被它忽略，iOS 26 實測）。只有這些自己的頁面用 `.hidesRootTabBar()` 收：閱讀器、固定版面閱讀器、RSS 文章、RSS 訂閱列表、作品詳情、個人資料頁、來源配置管理（使用者點名，2026-10-16）、書架選取模式（讓位給底部操作列）、探索的編輯首頁、欄目設定頁和它再推的子頁（使用者點名，2026-10-17；設定頁從長按「設定」進也收，同一頁）。被蓋住的頁面 `onDisappear` 會撤回要求，所以從收起的頁面再推出去的頁面要自己再要求一次，否則 Tab Bar 在下一層冒出來。每個分頁有自己的 `NavigationStack`（2026-10-16 試過一個 stack 包在 `TabView` 外、讓 push 自然蓋住 Tab Bar，2026-10-17 使用者決定改回這個結構：分頁根頁的 `.searchable` 到不了外層導覽列）。Fork分頁順序是探索・書架・訂閱・資源庫・設定；搜尋改由探索／書架的明確入口推入，RSS只從訂閱Tab進入、資源庫不再提供副入口（本輪使用者決定）；探索在最左、App 開在探索。Tab Bar 也不縮小：不用 iOS 26 的 `tabBarMinimizeBehavior`，永遠完整大小（使用者定 2026-10-15，蘋果沒有建議要縮小）。
+- 底部 Tab Bar 照 HIG 常駐：一般 push 進去的頁面、sheet、全螢幕、popover 都不收（使用者定，2026-10-15，推翻 2026-10-03 的「只在分頁根頁顯示」：收起的 Tab Bar 返回時會突然冒出來，SwiftUI `TabView` 沒有讓它跟著頁面一起滑走的做法——UIKit `hidesBottomBarWhenPushed` 被它忽略，iOS 26 實測）。只有這些自己的頁面用 `.hidesRootTabBar()` 收：订阅源管理的选择模式、閱讀器、固定版面閱讀器、RSS 文章、RSS 訂閱列表、作品詳情、個人資料頁、來源配置管理（使用者點名，2026-10-16）、書架選取模式（讓位給底部操作列）、探索的編輯首頁、欄目設定頁和它再推的子頁（使用者點名，2026-10-17；設定頁從長按「設定」進也收，同一頁）。被蓋住的頁面 `onDisappear` 會撤回要求，所以從收起的頁面再推出去的頁面要自己再要求一次，否則 Tab Bar 在下一層冒出來。每個分頁有自己的 `NavigationStack`（2026-10-16 試過一個 stack 包在 `TabView` 外、讓 push 自然蓋住 Tab Bar，2026-10-17 使用者決定改回這個結構：分頁根頁的 `.searchable` 到不了外層導覽列）。Fork分頁順序是探索・書架・訂閱・資源庫・設定；搜尋改由探索／書架的明確入口推入，RSS只從訂閱Tab進入、資源庫不再提供副入口（本輪使用者決定）；探索在最左、App 開在探索。Tab Bar 也不縮小：不用 iOS 26 的 `tabBarMinimizeBehavior`，永遠完整大小（使用者定 2026-10-15，蘋果沒有建議要縮小）。
 - 書架的 stack 只能用 `navigationDestination(item:)`／`(isPresented:)`，**不要加型別式 `navigationDestination(for:)`**：開書的卡片閱讀器由 UIKit（`ReaderNavigationTransitionDriver`）推進這個 stack，頁面裡自帶 `NavigationStack`；iOS 18 起，stack 只要有型別式 destination，就會在 push 結束後把這種頁面移掉，開書直接閃回書架（17.5 不會；2026-10-17 實測，`DetailReaderBackSwipeUITests` 書架開書的測試會抓到）。driver 只在閱讀器還在 stack 上時接管 delegate 和邊緣返回手勢，閱讀器離開後交還，不然書架上 SwiftUI 自己 push 的頁面會沒有動畫、不能左滑返回。
 - iPad 橫豎向與視窗 resize 都要能重排；需要 reader 重分頁時，以 SwiftUI 已量到的 viewport size 作為唯一觸發來源。
 - 寬螢幕設定頁、sheet、清單與 reader overlay 使用 `DSLayout.readable*Width` token 限制行長；不要直接寫 640/760/960 等 magic number。
@@ -176,6 +176,12 @@ iPad 是同一個 iOS app 的原生自適應版，不是另一個 app root。共
 - 自適應驗收至少涵蓋：不同 window size、橫直向、本地化長字串，以及最大 Dynamic Type / accessibility size。
 
 ---
+
+### 3.2 书源与订阅源管理
+
+- 默认浏览，圆角分组列表不常驻勾选框和批量操作栏。通过「更多 → 选择」进入多选，顶部显示全选或全不选和完成，底部提供删除、反选和更多。完成时清空选择。书源支持批量移动到分组。
+- 搜索或切换普通分组时，全选和反选只改变当前列表，保留范围外的选择。切换验证结果页清空选择；在 RSS 结果页缩小范围时排除不可见项，防止批量误删。
+- RSS 浏览时通过顶部「更多 → 验证活性」检查当前列表；选择时改用底部「更多 → 验证活性」，只检查已选源。没有选择时禁用批量操作。确认前展示数量，检查中可取消，结果不自动停用或删除源。
 
 ## 4. iOS 原生元件選型
 

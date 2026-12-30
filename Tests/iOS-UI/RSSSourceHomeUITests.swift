@@ -263,6 +263,26 @@ final class RSSSourceHomeUITests: XCTestCase {
         }
     }
 
+    @MainActor private func enterSelection(_ app: XCUIApplication) {
+        XCTAssertFalse(app.buttons["rss.manage.selectAll"].exists)
+        menu("選取", app: app)
+        XCTAssertTrue(app.buttons["rss.manage.selectAll"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["rss.manage.delete"].isEnabled)
+    }
+
+    @MainActor private func requestCheck(_ app: XCUIApplication, count: Int) {
+        let more = app.buttons["rss.manage.more"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        more.tap()
+        let check = app.buttons["驗證活性"].firstMatch
+        XCTAssertTrue(check.waitForExistence(timeout: 5))
+        check.tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(
+            format: "label CONTAINS %@", "\(count) 個訂閱源")).firstMatch.exists)
+    }
+
     @MainActor func testAvailabilityCheckAndConfirmation() throws {
         let directory = try fixture()
         defer { do { try FileManager.default.removeItem(at: directory) } catch { XCTFail("测试目录清理失败") } }
@@ -271,13 +291,22 @@ final class RSSSourceHomeUITests: XCTestCase {
         menu("管理訂閱源", app: app)
         let b = app.descendants(matching: .any).matching(identifier: "rss.manage.source.b").firstMatch
         XCTAssertTrue(b.waitForExistence(timeout: 10))
-        b.tap()
-        app.buttons["rss.manage.check"].tap()
-        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5)); app.alerts.firstMatch.buttons["取消"].tap()
+        XCTAssertFalse(app.buttons["rss.manage.delete"].exists)
+        requestCheck(app, count: 3)
+        app.alerts.firstMatch.buttons["取消"].tap()
         XCTAssertFalse(app.staticTexts["啟動頁已生成（未驗證網路）"].exists)
-        app.buttons["rss.manage.check"].tap(); app.alerts.firstMatch.buttons["開始驗證"].tap()
+        enterSelection(app)
+        b.tap()
+        requestCheck(app, count: 1)
+        app.alerts.firstMatch.buttons["開始驗證"].tap()
         XCTAssertTrue(app.staticTexts["啟動頁已生成（未驗證網路）"].waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(b.exists, "活性检查不能删除或停用源")
+        XCTAssertFalse(app.buttons["rss.manage.health.failed"].exists)
+        app.buttons["rss.manage.done"].tap()
+        XCTAssertTrue(app.buttons["rss.manage.selectAll"].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["rss.manage.delete"].exists)
+        enterSelection(app)
+        XCTAssertTrue(app.navigationBars["已選 0 個"].exists)
         app.terminate()
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("rss_articles.json").path),
                        "检查不能将文章抓取结果写入持久缓存")
@@ -312,36 +341,37 @@ final class RSSSourceHomeUITests: XCTestCase {
 
         XCTAssertTrue(a.waitForExistence(timeout: 10))
         XCTAssertFalse(failures.exists)
+        enterSelection(app)
         a.tap(); b.tap(); d.tap()
-        app.buttons["rss.manage.check"].tap()
+        requestCheck(app, count: 3)
         app.alerts.firstMatch.buttons["開始驗證"].tap()
         XCTAssertTrue(failures.waitForExistence(timeout: 12), app.debugDescription)
         XCTAssertTrue(generated.exists)
         XCTAssertTrue(failures.label.hasSuffix(" 2"))
         c.tap()
-        XCTAssertTrue(app.staticTexts["已選 4 個"].exists)
+        XCTAssertTrue(app.navigationBars["已選 4 個"].exists)
 
         failures.tap()
-        XCTAssertTrue(app.staticTexts["已選 0 個"].waitForExistence(timeout: 5), "切结果页清空原勾选")
+        XCTAssertTrue(app.navigationBars["已選 0 個"].waitForExistence(timeout: 5), "切结果页清空原勾选")
         XCTAssertTrue(a.exists && d.exists)
         XCTAssertFalse(b.exists || c.exists, "成功和未验证的源不能混入失败页")
         XCTAssertFalse(delete.isEnabled)
         selectAll.tap()
-        XCTAssertTrue(app.staticTexts["已選 2 個"].exists)
+        XCTAssertTrue(app.navigationBars["已選 2 個"].exists)
         invert.tap()
-        XCTAssertTrue(app.staticTexts["已選 0 個"].exists)
+        XCTAssertTrue(app.navigationBars["已選 0 個"].exists)
         invert.tap()
-        XCTAssertTrue(app.staticTexts["已選 2 個"].exists)
+        XCTAssertTrue(app.navigationBars["已選 2 個"].exists)
 
         generated.tap()
         XCTAssertTrue(b.waitForExistence(timeout: 5))
         XCTAssertFalse(a.exists || c.exists || d.exists)
-        XCTAssertTrue(app.staticTexts["已選 0 個"].exists)
+        XCTAssertTrue(app.navigationBars["已選 0 個"].exists)
         failures.tap()
         selectAll.tap()
         let group = app.buttons["rss.sourceGroup"].firstMatch
         group.tap(); app.buttons["News"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["已選 1 個"].waitForExistence(timeout: 8), "失败页内缩小分组会排除其他组的选择")
+        XCTAssertTrue(app.navigationBars["已選 1 個"].waitForExistence(timeout: 8), "失败页内缩小分组会排除其他组的选择")
         XCTAssertTrue(a.exists)
         XCTAssertFalse(d.exists)
         XCTAssertTrue(failures.label.hasSuffix(" 1"))
@@ -397,7 +427,7 @@ final class RSSSourceHomeUITests: XCTestCase {
         let group = app.buttons["rss.sourceGroup"].firstMatch
         let delete = app.buttons["rss.manage.delete"]
         XCTAssertTrue(a.waitForExistence(timeout: 10))
-        app.buttons["rss.manage.check"].tap()
+        requestCheck(app, count: 5)
         app.alerts.firstMatch.buttons["開始驗證"].tap()
         XCTAssertTrue(missing.waitForExistence(timeout: 12), app.debugDescription)
         XCTAssertTrue(app.buttons["rss.manage.health.http-423"].exists)
@@ -411,8 +441,9 @@ final class RSSSourceHomeUITests: XCTestCase {
         XCTAssertTrue(other.waitForNonExistence(timeout: 5))
         XCTAssertTrue(a.waitForExistence(timeout: 5) && b.exists)
         XCTAssertTrue(missing.label.hasSuffix(" 2"))
+        enterSelection(app)
         app.buttons["rss.manage.selectAll"].tap()
-        XCTAssertTrue(app.staticTexts["已選 2 個"].exists)
+        XCTAssertTrue(app.navigationBars["已選 2 個"].exists)
 
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "rss-health-404-selected"; shot.lifetime = .keepAlways; add(shot)
         delete.tap()
@@ -441,6 +472,7 @@ final class RSSSourceHomeUITests: XCTestCase {
         let a = rows.matching(identifier: "rss.manage.source.a").firstMatch
         let c = rows.matching(identifier: "rss.manage.source.c").firstMatch
         XCTAssertTrue(a.waitForExistence(timeout: 10), app.debugDescription)
+        enterSelection(app)
         a.tap(); c.tap()
         app.buttons["rss.manage.delete"].tap()
         let alert = app.alerts.firstMatch
@@ -456,7 +488,7 @@ final class RSSSourceHomeUITests: XCTestCase {
         app.buttons["rss.manage.delete"].tap(); app.alerts.firstMatch.buttons["刪除"].tap()
         let allDeleted = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: b)
         wait(for: [allDeleted], timeout: 5)
-        XCTAssertFalse(app.buttons["rss.manage.delete"].isEnabled)
+        XCTAssertTrue(app.buttons["rss.manage.delete"].waitForNonExistence(timeout: 5))
         app.terminate()
         let reloaded = launch(directory)
         reloaded.rootTab("訂閱").tap(); menu("管理訂閱源", app: reloaded)

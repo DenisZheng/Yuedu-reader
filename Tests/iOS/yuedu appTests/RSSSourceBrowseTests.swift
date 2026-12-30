@@ -55,7 +55,10 @@ struct RSSSourceBrowseTests {
         #expect(selection.ids == [a.id, b.id, c.id])
         selection.toggleAll([a.id, c.id])
         #expect(selection.ids == [b.id])
-        selection.ids.insert(a.id)
+        selection.invert([a.id, c.id])
+        #expect(selection.ids == [a.id, b.id, c.id])
+        selection.invert([c.id])
+        #expect(selection.ids == [a.id, b.id])
         store.removeSources(ids: Array(selection.ids))
         selection.retain(Set(store.sources.map(\.id)))
         #expect(selection.ids.isEmpty)
@@ -77,7 +80,7 @@ struct RSSSourceBrowseTests {
         selection.toggleAll(page, onlyPage: true)
         #expect(selection.ids.isEmpty)
         selection.ids = ["hidden", "first"]
-        selection.invert(page)
+        selection.invert(page, onlyPage: true)
         #expect(selection.ids == ["second"])
     }
 }

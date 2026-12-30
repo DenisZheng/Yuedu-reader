@@ -479,6 +479,9 @@ enum DSSpacing {
 // MARK: - Design System: Layout Tokens
 
 enum DSLayout {
+    /// iOS 17 工具栏的文件夹图标较宽，需为「移动到分组」留足空间。
+    static let sourceMoveToGroupLabelWidth: CGFloat = 132
+
     /// RSS列表的方形缩略图与大图比例；网格方形、瀑布流按实际图片尺寸显示。
     static let rssThumbnailSide: CGFloat = 60
     /// 订阅源图标网格最小宽度；大字模式扩列宽，列数由可用容器宽度决定。

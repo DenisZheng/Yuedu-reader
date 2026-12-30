@@ -51,6 +51,7 @@ final class BookSourceManagementModel: ObservableObject {
     /// Always a subset of the current page's filter: switching pages clears it, and a
     /// validation result that moves a source off the page drops it. Searching does not.
     @Published private(set) var selectedIDs: Set<UUID> = []
+    @Published private(set) var isSelecting = false
 
     // 选中时可以验证已停用的源，否则只验证启用的源。
     var canValidate: Bool { !selectedIDs.isEmpty || counts.enabled > 0 }
@@ -151,6 +152,8 @@ final class BookSourceManagementModel: ObservableObject {
 
     // MARK: Reads for rows and actions
 
+    var firstListedItem: Item? { items.dropFirst().first }
+
     func source(for id: UUID) -> BookSource? {
         indexByID[id].map { sources[$0] }
     }
@@ -189,32 +192,57 @@ final class BookSourceManagementModel: ObservableObject {
 
     // MARK: Selection
 
+    func beginSelecting() {
+        guard !isSelecting, counts.total > 0 else { return }
+        isSelecting = true
+        contentVersion += 1
+    }
+
+    func endSelecting() {
+        guard isSelecting else { return }
+        isSelecting = false
+        selectedIDs = []
+        selectionDidChange()
+    }
+
     func toggleSelection(_ id: UUID) {
-        if selectedIDs.contains(id) {
-            selectedIDs.remove(id)
-        } else {
+        setSelected(id, !isSelected(id))
+    }
+
+    func setSelected(_ id: UUID, _ selected: Bool) {
+        guard indexByID[id] != nil, isSelected(id) != selected else { return }
+        if selected {
+            beginSelecting()
             selectedIDs.insert(id)
+        } else {
+            selectedIDs.remove(id)
         }
         selectionDidChange()
     }
 
-    /// 全選 for the current page: selects exactly what the page shows, or clears it when
-    /// that is already the whole selection.
+    // 只改变当前搜索结果，其他分组和被搜索隐藏的选择保持不变。
     func toggleSelectAll() {
-        let pageIDs = Set(page.map { ids[$0] })
-        selectedIDs = selectedIDs == pageIDs ? [] : pageIDs
+        guard !page.isEmpty else { return }
+        let pageIDs = page.map { ids[$0] }
+        if isPageFullySelected {
+            selectedIDs.subtract(pageIDs)
+        } else {
+            beginSelecting()
+            selectedIDs.formUnion(pageIDs)
+        }
         selectionDidChange()
     }
 
-    /// 反選 within the current page.
     func invertSelection() {
-        let pageIDs = Set(page.map { ids[$0] })
-        selectedIDs = pageIDs.subtracting(selectedIDs)
+        guard !page.isEmpty else { return }
+        beginSelecting()
+        selectedIDs.formSymmetricDifference(page.map { ids[$0] })
         selectionDidChange()
     }
 
-    /// 選擇該分組 — the group's members come from the current page.
     func select(_ ids: Set<UUID>) {
+        guard !ids.isEmpty, counts.total > 0 else { return }
+        beginSelecting()
         selectedIDs.formUnion(ids)
         selectionDidChange()
     }
@@ -314,6 +342,7 @@ final class BookSourceManagementModel: ObservableObject {
             counts.discover = discover
             if counts != self.counts { self.counts = counts }
             rebuildFilterPage(animated: animated)
+            if sources.isEmpty { endSelecting() }
         }
         if let id = pendingRevealID {
             pendingRevealID = nil

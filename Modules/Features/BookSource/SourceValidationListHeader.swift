@@ -56,7 +56,7 @@ struct SourceValidationBadge: View {
     }
 }
 
-/// Stats card + page buttons shown at the top of the book-source list.
+/// 列表顶部的状态筛选和统计。
 /// Counts are computed by `BookSourceManagementModel` once per library or validation
 /// change — this used to scan every source four times per render, trimming each
 /// `exploreUrl` on the way. Before any run the failure pages read 0.
@@ -67,54 +67,18 @@ struct SourceValidationListHeader: View {
     @Binding var grouped: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DSSpacing.md) {
-            statsCard
+        VStack(alignment: .leading, spacing: DSSpacing.xs) {
             pageButtons
-        }
-        .padding(.vertical, DSSpacing.sm)
-    }
-
-    private var statsCard: some View {
-        VStack(spacing: 0) {
-            statRow(
-                icon: "checkmark.circle.fill",
-                title: localized("已啟用"),
-                value: "\(counts.enabled) / \(counts.total)"
-            )
-            Divider()
-            statRow(icon: "safari.fill", title: localized("支持發現"), value: "\(counts.discover)")
-        }
-        .padding(.horizontal, DSSpacing.md)
-        .padding(.vertical, DSSpacing.xs)
-        // The card carries its own surface so it follows 毛玻璃／分組卡片／透明度 like the
-        // rows below it. A hardcoded `secondarySystemBackground` here was opaque at every
-        // setting, which is what made the header read as a solid slab above a see-through
-        // list. `clipShape` stays for the `Divider`, which is content rather than surface.
-        .interfaceCardSurface(in: RoundedRectangle(cornerRadius: DSRadius.md, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: DSRadius.md, style: .continuous))
-    }
-
-    private func statRow(icon: String, title: String, value: String) -> some View {
-        HStack(spacing: DSSpacing.sm) {
-            Image(systemName: icon)
-                .foregroundColor(DSColor.accent)
-            Text(title)
-                .font(DSFont.subheadline)
-                .foregroundStyle(DSColor.textPrimary)
-            Spacer()
-            Text(value)
-                .font(DSFont.subheadline)
-                .foregroundColor(DSColor.textSecondary)
+            Text(String(
+                format: localized("已啟用 %1$d / %2$d · 支援發現 %3$d"),
+                counts.enabled, counts.total, counts.discover))
+                .font(DSFont.footnote)
+                .foregroundStyle(DSColor.textSecondary)
                 .monospacedDigit()
         }
         .padding(.vertical, DSSpacing.sm)
     }
 
-    /// 全部／抓取異常／正文異常 as system glass buttons. Each one is a page: switching
-    /// clears the selection, and the bottom bar's 全選 counts only the page on screen.
-    /// The buttons keep their natural width and scroll sideways once a large count
-    /// (「全部 50,000」), a longer language or an accessibility text size makes them wider
-    /// than the row — instead of wrapping into circles or truncating their counts.
     private var pageButtons: some View {
         HStack(spacing: DSSpacing.sm) {
             ScrollView(.horizontal) {
