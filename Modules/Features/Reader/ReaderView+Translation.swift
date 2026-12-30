@@ -44,7 +44,7 @@ extension ReaderView {
         guard chapter.book == bookId, effectiveReaderTranslation.isActive, chapter.language == readerTranslation.language else { return }
         if effectiveScrollMode {
             if chapter.spine == translationReadingPosition?.spineIndex {
-                let request = chapterContentRefreshRequest(chapterIndex: chapter.spine)
+                let request = chapterContentRefreshRequest(chapterIndex: chapter.spine, position: currentReaderRefreshPosition)
                 let renderer = epubRenderer
                 Task { @MainActor in _ = await renderer.refresh(request) }
             } else {
@@ -68,7 +68,7 @@ extension ReaderView {
     func translationChapterDidChange() {
         guard effectiveReaderTranslation.isActive else { return }
         if effectiveScrollMode, let spine = translationReadingPosition?.spineIndex, staleTranslatedChapters.remove(spine) != nil {
-            let request = chapterContentRefreshRequest(chapterIndex: spine)
+            let request = chapterContentRefreshRequest(chapterIndex: spine, position: currentReaderRefreshPosition)
             let renderer = epubRenderer
             Task { @MainActor in _ = await renderer.refresh(request) }
         }

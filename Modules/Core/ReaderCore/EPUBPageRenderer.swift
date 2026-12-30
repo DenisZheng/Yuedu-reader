@@ -148,6 +148,7 @@ final class EPUBPageRenderer: ObservableObject {
         /// caller immediately but stays registered while its visible commit is still
         /// outstanding, so the host's acknowledgement can still record the coverage.
         var continuation: CheckedContinuation<ReaderRenderRefreshResult, Never>?
+        let layoutViewportSize: CGSize?
         var coverage: RefreshRevisionCoverage = .none
     }
 
@@ -162,6 +163,8 @@ final class EPUBPageRenderer: ObservableObject {
         let request: ReaderRenderRefreshRequest
         let revisions: RefreshRevisionSnapshot
         let applied: RefreshAppliedRevisionSnapshot
+        let inheritedLayoutSize: CGSize?
+        private var inheritedLayoutRevision: UInt64? { inheritedLayoutSize == nil ? nil : revisions.layout }
         let engine: (any PageRenderingProvider)?
         let scrollEngine: CoreTextScrollEngine?
 
@@ -202,8 +205,13 @@ final class EPUBPageRenderer: ObservableObject {
                 case .layout, .documentStyle:
                     break
                 case .appearance, .chapterContent, .modeActivation:
-                    await browser.preloadChapter(at: request.position.spineIndex)
+                    if inheritedLayoutSize == nil { await browser.preloadChapter(at: request.position.spineIndex) }
                 }
+            }
+            // 章节或外观更新若打断了同一模式的排版，必须接手尚未完成的尺寸变更。
+            if let inheritedLayoutSize, request.intent != .modeActivation {
+                await invalidatePagedLayout(engine, newSize: inheritedLayoutSize,
+                                            ensuringSpine: request.position.spineIndex)
             }
             let coverage: RefreshRevisionCoverage
             switch request.intent {
@@ -227,7 +235,7 @@ final class EPUBPageRenderer: ObservableObject {
                     await browser.refreshRegexHighlightAppearanceIfNeeded()
                 }
                 coverage = RefreshRevisionCoverage(
-                    layout: nil,
+                    layout: inheritedLayoutRevision,
                     appearance: revisions.appearance,
                     content: nil
                 )
@@ -241,15 +249,15 @@ final class EPUBPageRenderer: ObservableObject {
                 // chapter on its placeholder forever. `submitChapterContentRefresh` feeds
                 // the engine directly and this intent only re-places the visible page.
                 coverage = RefreshRevisionCoverage(
-                    layout: nil,
+                    layout: inheritedLayoutRevision,
                     appearance: nil,
                     content: revisions.content
                 )
-                if chapterIndex != request.position.spineIndex {
+                if inheritedLayoutSize == nil, chapterIndex != request.position.spineIndex {
                     return .completed(coverage)
                 }
             case .modeActivation:
-                let needsLayout = applied.pagedLayout < revisions.layout
+                let needsLayout = inheritedLayoutSize != nil || applied.pagedLayout < revisions.layout
                 let needsAppearance =
                     applied.pagedAppearance < revisions.appearance
                 let needsContent = applied.pagedContent < revisions.content
@@ -298,7 +306,7 @@ final class EPUBPageRenderer: ObservableObject {
             case .appearance:
                 return .requiresVisibleCommit(
                     RefreshRevisionCoverage(
-                        layout: nil,
+                        layout: inheritedLayoutRevision,
                         appearance: revisions.appearance,
                         content: nil
                     )
@@ -315,10 +323,15 @@ final class EPUBPageRenderer: ObservableObject {
                     scrollEngine.invalidateChapterDocument(at: chapterIndex)
                     return .requiresVisibleCommit(
                         RefreshRevisionCoverage(
-                            layout: nil,
+                            layout: inheritedLayoutRevision,
                             appearance: nil,
                             content: revisions.content
                         )
+                    )
+                }
+                if let inheritedLayoutRevision {
+                    return .requiresVisibleCommit(
+                        RefreshRevisionCoverage(layout: inheritedLayoutRevision, appearance: nil, content: nil)
                     )
                 }
                 return .completed(
@@ -329,7 +342,7 @@ final class EPUBPageRenderer: ObservableObject {
                     )
                 )
             case .modeActivation:
-                let needsLayout = applied.scrollLayout < revisions.layout
+                let needsLayout = inheritedLayoutSize != nil || applied.scrollLayout < revisions.layout
                 let needsAppearance =
                     applied.scrollAppearance < revisions.appearance
                 let needsContent = applied.scrollContent < revisions.content
@@ -1002,6 +1015,11 @@ final class EPUBPageRenderer: ObservableObject {
         // a newer commit replaces it in `completeRefreshPreparation`, and only the
         // host's acknowledgement clears it.
         let outstandingCommitID = pendingVisibleRefreshCommit?.transactionID
+        let requestedLayoutSize = layoutViewportSize(of: request)
+        let inheritedLayoutSize = requestedLayoutSize == nil ? refreshTransactions.first { id, context in
+            refreshPreparationTasks[id] != nil && context.request.mode == request.mode
+                && context.layoutViewportSize != nil
+        }?.value.layoutViewportSize : nil
         let supersededTransactions = refreshTransactions
         refreshTransactions.removeAll(keepingCapacity: true)
         let supersededPreparationTasks = refreshPreparationTasks
@@ -1043,7 +1061,11 @@ final class EPUBPageRenderer: ObservableObject {
         case .modeActivation:
             break
         }
-        updateRenderSettings(request.settings)
+        // 供给章节时可能已换页、旋转或收起状态栏，不能把旧设置写回任一引擎。
+        switch request.intent {
+        case .chapterContent: break
+        default: updateRenderSettings(request.settings)
+        }
 
         let revisions = RefreshRevisionSnapshot(
             layout: layoutRevision,
@@ -1053,7 +1075,8 @@ final class EPUBPageRenderer: ObservableObject {
         refreshTransactions[transactionID] = RefreshTransactionContext(
             request: request,
             revisions: revisions,
-            continuation: continuation
+            continuation: continuation,
+            layoutViewportSize: requestedLayoutSize ?? inheritedLayoutSize
         )
         let preparation = RefreshPreparation(
             request: request,
@@ -1066,6 +1089,7 @@ final class EPUBPageRenderer: ObservableObject {
                 scrollAppearance: scrollAppliedAppearanceRevision,
                 scrollContent: scrollAppliedContentRevision
             ),
+            inheritedLayoutSize: inheritedLayoutSize,
             engine: engine,
             scrollEngine: scrollEngine
         )
@@ -1076,6 +1100,17 @@ final class EPUBPageRenderer: ObservableObject {
                 transactionID: transactionID,
                 result: result
             )
+        }
+    }
+
+    private func layoutViewportSize(of request: ReaderRenderRefreshRequest) -> CGSize? {
+        guard request.viewportSize.width > 0, request.viewportSize.height > 0 else { return nil }
+        switch request.intent {
+        case .layout, .documentStyle: return request.viewportSize
+        case .modeActivation:
+            let applied = request.mode == .paged ? pagedAppliedLayoutRevision : scrollAppliedLayoutRevision
+            return applied < layoutRevision ? request.viewportSize : nil
+        case .appearance, .chapterContent: return nil
         }
     }
 

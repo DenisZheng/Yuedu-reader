@@ -845,6 +845,35 @@ struct ReaderRenderRefreshTests {
         #expect(submitted.size == size)
     }
 
+    @Test("章节到达不得覆盖供给期间的新设置或取消尚未完成的排版")
+    func lateChapterKeepsCurrentLayout() async throws {
+        let renderer = EPUBPageRenderer()
+        let portrait = CGSize(width: 320, height: 480)
+        let landscape = CGSize(width: 480, height: 320)
+        renderer.loadTXT(
+            attributedBuilder: MutableReaderRefreshBuilder(body: String(repeating: "正文示例\n", count: 100)),
+            bookIdentifier: UUID().uuidString, renderSize: portrait, settings: Self.makeSettings(fontSize: 18)
+        )
+        await waitUntilPagedReady(renderer)
+        let arrival = Self.request(intent: .chapterContent(0), viewportSize: portrait)
+        let resize = ReaderRenderRefreshRequest(
+            intent: .layout, mode: .paged, settings: Self.makeSettings(fontSize: 23),
+            position: .chapterStart(0), viewportSize: landscape
+        )
+        let first = Task { await renderer.refresh(resize) }
+        let second = Task { await renderer.refresh(arrival) }
+        try await waitUntil { renderer.refreshPreparationCompletionCount >= 2 }
+        let commit = try #require(renderer.pendingVisibleRefreshCommit)
+        #expect(commit.transactionID == 2)
+        renderer.finishVisibleRefresh(transactionID: commit.transactionID, outcome: .applied)
+        #expect(await first.value == .superseded(transactionID: 1))
+        #expect(await second.value == .completed(transactionID: 2))
+        let engine = renderer.engine as? CoreTextPageEngine
+        #expect(engine?.renderSettings.fontSize == 23)
+        #expect(renderer.scrollEngine?.renderSettings.fontSize == 23)
+        #expect(engine?.layouts[0]?.renderSize == landscape)
+    }
+
     @Test("a snapshot size laid out and taken back leaves the page count it started with")
     func snapshotSizeTakenBackRestoresPageCount() async {
         let portrait = CGSize(width: 320, height: 480)
