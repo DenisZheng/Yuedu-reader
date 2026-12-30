@@ -2800,6 +2800,7 @@ struct ReaderView: View {
                         get: { readerTheme },
                         set: { readerTheme = $0 }
                     ),
+                    pageSettings: readerRenderSettings(for: activeReaderDisplayMode),
                     readerSafeTop: effectiveReaderSafeTop,
                     readerSafeBottom: effectiveReaderSafeBottom,
                     pageMarginHUpperBound: pageMarginHUpperBound,

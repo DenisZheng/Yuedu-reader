@@ -57,6 +57,7 @@ final class ReaderFragmentRasterizer: @unchecked Sendable {
         let spine: Int
         /// Highlight line boxes in document space; the fragment holds only part of a line.
         let highlightSpans: HighlightLineSpans
+        let underlines: ReaderTextUnderlineLines
     }
 
     enum Content {
@@ -163,6 +164,7 @@ final class ReaderFragmentRasterizer: @unchecked Sendable {
                     skipAuthoredBackgroundPaint: browser.skipBackground,
                     textPaintPhase: browser.fragment.textPaintPhase,
                     highlightSpans: browser.highlightSpans,
+                    underlines: browser.underlines,
                     origin: browser.fragment.renderingRect.origin)
             }.cgImage
         }

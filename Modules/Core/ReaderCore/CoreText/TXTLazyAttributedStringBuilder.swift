@@ -85,7 +85,16 @@ struct TXTLazyAttributedStringBuilder: AttributedStringBuilding {
             throw AttributedStringBuildingError.chapterOutOfRange(index)
         }
 
-        let chapterTitle = chapterTitle(at: index)
+        return await Self.typeset(chapterText, title: chapterTitle(at: index), settings: settings,
+                                  themeTextColor: themeTextColor, themeBackgroundColor: themeBackgroundColor,
+                                  columnWidth: renderSize.value.width - settings.contentInsets.left - settings.contentInsets.right,
+                                  parsesAozoraMarkup: parsesAozoraMarkup)
+    }
+
+    // 设置预览直接排样文，不读取书籍，也不对样文套用用户的正文替换规则。
+    static func typeset(_ chapterText: String, title chapterTitle: String, settings: ReaderRenderSettings,
+                        themeTextColor: UIColor, themeBackgroundColor: UIColor, columnWidth: CGFloat,
+                        parsesAozoraMarkup: Bool) async -> AttributedChapterBuildResult {
         let paragraphs = TXTChapterParser.paragraphsForChapterContent(chapterText)
 
         let bodyFont = UserReaderFontResolver.bodyFont(size: settings.fontSize, isBold: settings.isBold)
@@ -115,7 +124,6 @@ struct TXTLazyAttributedStringBuilder: AttributedStringBuilding {
         let attrStr = NSMutableAttributedString()
         // `.zero` only for a builder nothing has sized (a test building a chapter by hand): the
         // title takes its 1pt floor and the bubble pass below skips, as it does for any width <= 0.
-        let columnWidth = renderSize.value.width - settings.contentInsets.left - settings.contentInsets.right
         await ChapterTitleAttributedBuilder.append(
             title: chapterTitle,
             style: settings.chapterTitleStyle,

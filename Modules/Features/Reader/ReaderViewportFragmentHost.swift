@@ -57,6 +57,7 @@ final class ReaderViewportFragmentHost: UIView {
         var fragments: [BrowserPaintFragment] = []
         /// Highlight line boxes around `query`, in document space.
         var highlightSpans = HighlightLineSpans([DisplayItem]())
+        var underlines = ReaderTextUnderlineLines([DisplayItem](), style: nil)
         init(_ owner: BrowserScrollChapter) {
             self.owner = owner
             view.isUserInteractionEnabled = false
@@ -81,7 +82,7 @@ final class ReaderViewportFragmentHost: UIView {
         enum Content: Equatable {
             case coreText(renderingRect: CGRect, lineIndices: IndexSet, underline: ReaderTextUnderlineDecoration?)
             /// The surface compares browser display lists (`configure`).
-            case browser(revision: UInt64)
+            case browser(revision: UInt64, underline: ReaderTextUnderlineDecoration?)
         }
         let content: Content
         let scale: CGFloat
@@ -272,20 +273,29 @@ final class ReaderViewportFragmentHost: UIView {
             }
             // Fragments cover everything this update may paint, the lead included.
             let demand = prepaintWindow.offsetBy(dx: -input.origin.x, dy: -input.origin.y)
-            if state.revision != input.chapter.layoutRevision || state.scale != scale || !state.query.contains(demand) {
+            if state.revision != input.chapter.layoutRevision || state.scale != scale
+                || state.underlines.style != underline || !state.query.contains(demand) {
                 let prepare = Self.signposter.beginInterval("viewport.paintPrepare",
                     "backend=browser spine=\(input.chapter.spineIndex) revision=\(input.chapter.layoutRevision)")
                 state.query = demand.insetBy(dx: 0, dy: -viewport.height * 0.5)
-                state.fragments = input.chapter.document.paintFragments(in: state.query, scale: scale,
-                    textDecorationBounds: Self.decorationBounds)
-                // A line's pieces can land in different fragments, each painted alone; the
-                // spans see every item of every line those fragments draw. The margin takes
-                // in a line that only grazes the query.
+                // 用相邻片段合并整行底线，避免跨块的虚线从头开始。
                 let lines = state.query.insetBy(dx: 0, dy: -viewport.height)
-                state.highlightSpans = HighlightLineSpans(input.chapter.document.displayList.items.lazy.filter { item in
-                    guard case .text(let text) = item else { return false }
-                    return text.rect.rawValue.maxY >= lines.minY && text.rect.rawValue.minY <= lines.maxY
-                })
+                let items = input.chapter.document.displayList.items.lazy.filter { item in
+                    let rect: CGRect
+                    switch item {
+                    case .text(let text): rect = text.rect.rawValue
+                    case .image(let image): rect = image.rect.rawValue
+                    case .fill: return false
+                    }
+                    return rect.maxY >= lines.minY && rect.minY <= lines.maxY
+                }
+                state.highlightSpans = HighlightLineSpans(items)
+                let underlines = ReaderTextUnderlineLines(items, style: underline)
+                state.underlines = underlines
+                state.fragments = input.chapter.document.paintFragments(in: state.query, scale: scale,
+                    textDecorationBounds: { line, text in
+                        Self.decorationBounds(line, text).union(underlines.paintBounds(line: line, text: text))
+                    })
                 Self.signposter.endInterval("viewport.paintPrepare", prepare,
                     "fragments=\(state.fragments.count)")
                 state.revision = input.chapter.layoutRevision
@@ -305,10 +315,11 @@ final class ReaderViewportFragmentHost: UIView {
                     let order = CGFloat(fragment.paintOrder)
                     if entry.surface.layer.zPosition != order { entry.surface.layer.zPosition = order }
                     want(entry, key: key,
-                         identity: RasterIdentity(content: .browser(revision: entry.contentRevision), scale: scale),
+                         identity: RasterIdentity(content: .browser(revision: entry.contentRevision,
+                             underline: fragment.textPaintPhase == .decorations ? underline : nil), scale: scale),
                          renderingRect: fragment.renderingRect, global: global) {
                         .browser(.init(fragment: fragment, skipBackground: skipBackground, spine: spine,
-                                       highlightSpans: state.highlightSpans))
+                                       highlightSpans: state.highlightSpans, underlines: state.underlines))
                     }
                 }
             }

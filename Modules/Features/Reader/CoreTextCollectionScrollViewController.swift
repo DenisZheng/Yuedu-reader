@@ -42,6 +42,16 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
     private var frameDiagnostics: ReaderScrollFrameDiagnostics?
     /// FB-173 diagnostic: logs where a touch went that the page never answered.
     private var pageTouchProbe: ReaderPageTouchProbe?
+    /// The one selection of the page: tiles come and go under it.
+    private(set) lazy var textSelection = BrowserTextSelectionController(view: collectionView) { [weak self] in
+        guard let self else { return [] }
+        return collectionView.visibleCells.compactMap { ($0 as? BrowserScrollTileCell)?.interactiveView.textInteraction }
+    }
+    /// Scrolls the text under a handle held near an end of the page.
+    private(set) var selectionScrollLink: CADisplayLink?
+    /// The held handle's finger, in `view`, which does not scroll.
+    private var selectionDragPoint: CGPoint?
+    private var hasScrolledForSelection = false
     private var lastBridgeViewportSize: CGSize = .zero
     private var cancellables: Set<AnyCancellable> = []
     /// The latest explicit navigation target or settled reading checkpoint.
@@ -354,13 +364,17 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
         collectionView.addGestureRecognizer(longPress)
 
         configureTapPriority()
+        // The handles' pan takes only touches on a handle, so no other scroll waits for it.
+        collectionView.panGestureRecognizer.require(toFail: textSelection.handlePan)
+        textSelection.onHeldSelectionCleared = { [weak self] in self?.stopSelectionScroll() }
+        textSelection.onHandleDrag = { [weak self] point in self?.selectionHandleMoved(to: point) }
         pageTouchProbe = ReaderPageTouchProbe(
             page: collectionView,
-            answering: [collectionView.panGestureRecognizer, tapGesture, longPress],
-            owner: self
-        ) { [weak self] in
-            self?.pageTouchProbeState ?? "gone"
-        }
+            answering: [collectionView.panGestureRecognizer, tapGesture, longPress, textSelection.handlePan],
+            owner: self,
+            isMenuShowing: { [weak self] in self?.textSelection.menuVisible == true || self?.isEditMenuVisible == true },
+            describePage: { [weak self] in self?.pageTouchProbeState ?? "gone" }
+        )
         bindEngine()
         if scrollAxis == .vertical { frameDiagnostics = ReaderScrollFrameDiagnostics(scrollView: collectionView) }
     }
@@ -373,6 +387,7 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         pageTouchProbe?.uninstall()
+        selectionHandleMoved(to: nil)
     }
 
     /// What `ReaderPageTouchProbe` logs about the page beside the touch: whether it was moving,
@@ -1158,7 +1173,17 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
         }
     }
 
+    /// The selected range counts characters of one chapter's text. Once that chapter is gone, or
+    /// laid out again with other text (整章翻譯), the range means nothing.
+    private func dropSelectionOfReplacedText() {
+        guard textSelection.selection.hasSelection,
+              engine.browserChapter(at: textSelection.spineIndex)?.document.sourceText != textSelection.sourceText
+        else { return }
+        textSelection.invalidate()
+    }
+
     private func handle(event: CoreTextScrollEngine.Event) {
+        dropSelectionOfReplacedText()
         switch event {
         case .reset(let restorePosition):
             fragmentHost.reset()
@@ -1753,6 +1778,8 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
         /// 自動閱讀's continuous scroll. Sixty writes a second, so it is the one
         /// source that does not trace — see `setScrollOffset`.
         case autoRead
+        /// The text moving under a selection handle held at an end of the page: every frame too.
+        case selectionDrag
     }
 
     /// **The only place `contentOffset` is written.**
@@ -1786,7 +1813,7 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
         }
         // A per-frame source would fill the log with sixty identical lines a
         // second and drown the traces that exist to explain position bugs.
-        guard source != .autoRead else { return }
+        guard source != .autoRead, source != .selectionDrag else { return }
         posTrace(
             "offset.\(source.rawValue)",
             "from=\(String(format: "%.1f", scrollAxis == .vertical ? before.y : before.x)) "
@@ -1846,6 +1873,82 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
         // Narration moved the reader, not their finger — and narration declares itself as
         // an intent, so this is accounted for without claiming the reader did it.
         commitProgress(readerDriven: false, reason: "programmatic")
+    }
+
+    // MARK: - Selecting past the screen
+
+    /// How close to an end of the page a held handle starts the text moving.
+    private static let selectionScrollZone: CGFloat = 60
+
+    private func selectionHandleMoved(to point: CGPoint?) {
+        selectionDragPoint = point.map { collectionView.convert($0, to: view) }
+        if selectionDragPoint != nil, selectionScrollSpeed != 0 {
+            guard selectionScrollLink == nil else { return }
+            // The reader now decides the position, as when a drag begins.
+            restoreAwaitingLayout = nil
+            hasScrolledForSelection = true
+            let link = CADisplayLink(target: self, selector: #selector(selectionScrollTick(_:)))
+            link.add(to: .main, forMode: .common)
+            selectionScrollLink = link
+        } else {
+            stopSelectionScroll()
+            if point == nil, hasScrolledForSelection {
+                hasScrolledForSelection = false
+                commitProgress(readerDriven: true, reason: "selectionDrag")
+            }
+        }
+    }
+
+    // 重排可能在手指抬起前清空选区，先停滚动，抬手时再提交进度。
+    private func stopSelectionScroll() {
+        selectionDragPoint = nil
+        selectionScrollLink?.invalidate()
+        selectionScrollLink = nil
+    }
+
+    @objc private func selectionScrollTick(_ link: CADisplayLink) {
+        scrollForSelection(seconds: link.targetTimestamp - link.timestamp)
+    }
+
+    /// One frame of it: move the text, then select up to what is now under the finger.
+    func scrollForSelection(seconds: TimeInterval) {
+        guard let point = selectionDragPoint else { return }
+        let distance = selectionScrollSpeed * seconds
+        guard distance != 0 else { return }
+        let offset = collectionView.contentOffset
+        // Offsets grow toward the content's end on both axes (`scrollableAxisRange`).
+        setScrollOffset(scrollAxis == .vertical ? CGPoint(x: offset.x, y: offset.y + distance)
+                                                : CGPoint(x: offset.x + distance, y: offset.y), source: .selectionDrag)
+        collectionView.layoutIfNeeded()
+        textSelection.moveHandle(to: collectionView.convert(point, from: view))
+    }
+
+    /// Points per second toward the content's end (negative toward its start), faster the nearer
+    /// the finger is to the edge; 0 away from the edges, and once the selected chapter's own end is
+    /// on screen, since a selection stays in its chapter.
+    private var selectionScrollSpeed: CGFloat {
+        guard let point = selectionDragPoint, let rows = engine.chapterRanges[textSelection.spineIndex],
+              let first = rows.first, let last = rows.last else { return 0 }
+        let page = collectionView.frame
+        // Vertical writing reads right to left: its end is the left edge.
+        let toEnd = scrollAxis == .vertical ? page.maxY - point.y : point.x - page.minX
+        let toStart = scrollAxis == .vertical ? point.y - page.minY : page.maxX - point.x
+        let depth: CGFloat, row: Int
+        if toEnd < Self.selectionScrollZone { (depth, row) = (Self.selectionScrollZone - toEnd, last) }
+        else if toStart < Self.selectionScrollZone { (depth, row) = (toStart - Self.selectionScrollZone, first) }
+        else { return 0 }
+        if let cell = collectionView.cellForItem(at: IndexPath(item: row, section: 0)) {
+            let tile = cell.convert(cell.bounds, to: view)
+            let isWhollyShown = switch (scrollAxis, depth > 0) {
+            case (.vertical, true): tile.maxY <= page.maxY
+            case (.vertical, false): tile.minY >= page.minY
+            case (.horizontalRTL, true): tile.minX >= page.minX
+            case (.horizontalRTL, false): tile.maxX <= page.maxX
+            }
+            if isWhollyShown { return 0 }
+        }
+        let share = min(1, abs(depth) / Self.selectionScrollZone)
+        return (depth > 0 ? 1 : -1) * (120 + 600 * share * share)
     }
 
     // MARK: - Position diagnostics
@@ -2180,6 +2283,10 @@ extension CoreTextCollectionScrollViewController: UICollectionViewDataSource, UI
         if indexPath.item < engine.chunks.count, case .browser(let tile) = engine.chunks[indexPath.item] {
             let cell = collectionView.dequeueReusableCell(withReuseIdentifier: BrowserScrollTileCell.reuseIdentifier,
                                                          for: indexPath) as! BrowserScrollTileCell
+            if cell.interactiveView.sharedTextSelection == nil {
+                cell.interactiveView.sharedTextSelection = textSelection
+                pageTouchProbe?.countAnswers(of: cell.interactiveView.textGestures)
+            }
             cell.onAccessibilityMenu = { [weak self] in self?.onTap?() }
             cell.onLinkActivate = { [weak self, weak cell] region in
                 guard let self, let cell else { return }
@@ -2383,6 +2490,7 @@ extension CoreTextCollectionScrollViewController: UICollectionViewDataSource, UI
         // Sub-point adjustments are device-pixel quantisation, not movement.
         guard abs(delta) > 1 else { return }
         guard !isApplyingReadingPosition,
+              selectionScrollLink == nil,
               !scrollView.isDragging,
               !scrollView.isDecelerating
         else { return }

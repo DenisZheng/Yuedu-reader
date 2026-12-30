@@ -10,12 +10,18 @@ import UIKit
 /// the system default — fails here instead of on a device.
 @Suite("UIKit delegate witnesses")
 struct UIKitDelegateWitnessTests {
+    @Test func selectionMenuAvoidsText() {
+        #expect(BrowserTextSelectionController.instancesRespond(to:
+            NSSelectorFromString("editMenuInteraction:targetRectForConfiguration:")))
+    }
+
     @Test("scroll reader's edit-menu delegate methods are exposed to UIKit", arguments: [
         "editMenuInteraction:menuForConfiguration:suggestedActions:",
         "editMenuInteraction:willPresentMenuForConfiguration:animator:",
         "editMenuInteraction:willDismissMenuForConfiguration:animator:",
     ])
     func scrollReaderEditMenu(selector: String) {
+        #expect(BrowserTextSelectionController.instancesRespond(to: NSSelectorFromString(selector)))
         #expect(CoreTextCollectionScrollViewController.instancesRespond(to: NSSelectorFromString(selector)))
     }
 }

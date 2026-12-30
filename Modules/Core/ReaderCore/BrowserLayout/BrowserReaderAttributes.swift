@@ -37,14 +37,18 @@ enum ReaderDisplayListDrawer {
     ///   - origin: Where `list`'s own origin sits in `highlightSpans`' space.
     static func draw(_ list: DisplayList, in context: CGContext, skipAuthoredBackgroundPaint: Bool = false,
                      textPaintPhase: TextPaintPhase = .all,
-                     highlightSpans: HighlightLineSpans? = nil, origin: CGPoint = .zero) {
+                     highlightSpans: HighlightLineSpans? = nil,
+                     underlines: ReaderTextUnderlineLines? = nil, origin: CGPoint = .zero) {
+        let underlines = underlines ?? ReaderTextUnderlineLines(list.items, style: .current())
         let spans = highlightSpans ?? HighlightLineSpans(list.items)
         let base = context.ctm
         list.draw(in: context, skipAuthoredBackgroundPaint: skipAuthoredBackgroundPaint, textPaintPhase: textPaintPhase) { line, text, context in
             let fragments = RegexHighlightDecorationRenderer.horizontalFragments(line: line, origin: .zero,
                 attributedString: text, range: NSRange(location: 0, length: text.length))
-            guard !fragments.isEmpty else { return }
-            spans.paint(fragments, local: context.ctm, base: base, origin: origin, context: context)
+            if !fragments.isEmpty {
+                spans.paint(fragments, local: context.ctm, base: base, origin: origin, context: context)
+            }
+            underlines.paint(line, base: base, origin: origin, context: context)
         }
     }
 }

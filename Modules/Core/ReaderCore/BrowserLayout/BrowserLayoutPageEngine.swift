@@ -381,7 +381,12 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     private var regexHighlightNeedsRelayout = false
     private var themeTextColor: UIColor
     private var themeBackgroundColor: UIColor
-    private var cachedReaderBackgroundImageURL: URL?
+    private struct ReaderBackgroundKey: Equatable {
+        let url: URL?
+        let pageSize: CGSize
+        let scale: CGFloat
+    }
+    private var cachedReaderBackgroundKey: ReaderBackgroundKey?
     private var cachedReaderBackgroundImage: UIImage?
 
     // MARK: - Per-chapter state
@@ -1512,11 +1517,26 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     /// Same one-entry cache as `CoreTextPageEngine`: the placeholder page needs the
     /// artwork a laid-out page draws for itself, and decoding it per page turn is not
     /// something a loading screen should pay for.
+    // 大图按页面像素一次缩放，避免每次翻页都解码全尺寸照片。
+    nonisolated static func fitted(_ image: UIImage, toPage pageSize: CGSize, scale: CGFloat) -> UIImage {
+        let pagePixels = pageSize.width * pageSize.height * scale * scale
+        let imagePixels = image.size.width * image.size.height * image.scale * image.scale
+        guard pagePixels > 0, imagePixels > pagePixels else { return image }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        return UIGraphicsImageRenderer(size: pageSize, format: format).image { _ in
+            CoreTextPageView.drawPageBackground(image, in: CGRect(origin: .zero, size: pageSize))
+        }
+    }
+
     private func currentReaderBackgroundImage() -> UIImage? {
-        let url = settings.readerBackgroundImageURL
-        guard cachedReaderBackgroundImageURL != url else { return cachedReaderBackgroundImage }
-        cachedReaderBackgroundImageURL = url
-        cachedReaderBackgroundImage = url.flatMap { UIImage(contentsOfFile: $0.path) }
+        let key = ReaderBackgroundKey(url: settings.readerBackgroundImageURL, pageSize: renderSize,
+                                      scale: settings.displayScale)
+        guard cachedReaderBackgroundKey != key else { return cachedReaderBackgroundImage }
+        cachedReaderBackgroundKey = key
+        cachedReaderBackgroundImage = key.url.flatMap { UIImage(contentsOfFile: $0.path) }.map {
+            Self.fitted($0, toPage: key.pageSize, scale: key.scale)
+        }
         return cachedReaderBackgroundImage
     }
 
@@ -1580,6 +1600,7 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
             return DisplayListRenderer.render(
                 list,
                 size: renderSize,
+                scale: settings.displayScale,
                 backgroundColor: themeBackgroundColor,
                 readerBackgroundImage: currentReaderBackgroundImage(),
                 bars: pageBarsProvider?(globalPage)
