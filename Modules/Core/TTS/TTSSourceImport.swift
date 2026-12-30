@@ -3,6 +3,12 @@ import Foundation
 // MARK: - ImportedTTSSource: ImportableSource
 
 extension ImportedTTSSource: ImportableSource {
+    // 导入按 URL 去重，选择和删除却按 ID 生效，同 ID 可以对应多行。
+    static func matching(_ ids: Set<String>, in sources: [Self]) -> [Self] {
+        guard !ids.isEmpty else { return [] }
+        return sources.filter { ids.contains($0.id) }
+    }
+
     var importDisplayName: String {
         name.isEmpty ? urlTemplate : name
     }

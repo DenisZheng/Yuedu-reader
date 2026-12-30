@@ -24,6 +24,8 @@ struct BookSourceListView: View {
 
     @State private var showDeleteConfirm = false
     @State private var showMoreMenu = false
+    @State private var selectionMenu = false
+    @State private var moreSequence = DismissalSequencedPresentation<MoreAction>()
     @State private var showSourceCheck = false
     /// The sources a 書源驗證 options sheet was opened for, frozen when it was opened and
     /// handed to the sheet as its item. The sheet used to read a separate `@State` array
@@ -183,7 +185,7 @@ struct BookSourceListView: View {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     BookSourceAddToolbarControl(flow: addFlow)
                         .disabled(readFailed)
-                    Menu {
+                    moreMenu(selection: false) {
                         Button {
                             enableAll()
                         } label: {
@@ -234,6 +236,7 @@ struct BookSourceListView: View {
                         } label: {
                             Label(localized("來源配置驗證"), systemImage: "stethoscope")
                         }
+                        .disabled(!model.canValidate)
                         Divider()
                         Button {
                             showGroupByDomainConfirm = true
@@ -253,6 +256,11 @@ struct BookSourceListView: View {
                 }
             }
             .bookSourceAddFlow(addFlow)
+            .sheet(isPresented: $showMoreMenu, onDismiss: performAfterDismissal) {
+                DismissalSequencedActionChooser(title: localized("更多"), actions: moreActions) {
+                    moreSequence.select($0)
+                }
+            }
             .sheet(item: $pendingExport) { export in
                 ShareExportSheet(export: export)
             }
@@ -777,7 +785,7 @@ struct BookSourceListView: View {
 
             Spacer().frame(width: 10)
 
-            Menu {
+            moreMenu(selection: true) {
                 Button {
                     enableSelected()
                 } label: {
@@ -796,6 +804,7 @@ struct BookSourceListView: View {
                 } label: {
                     Label(localized("來源配置驗證"), systemImage: "stethoscope")
                 }
+                .disabled(!model.canValidate)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(DSFont.toolbarIcon)
@@ -863,6 +872,74 @@ struct BookSourceListView: View {
 
     private func disableSelected() {
         store.setEnabledByUser(ids: model.selectedIDs, enabled: false)
+    }
+
+    private enum MoreAction: Hashable {
+        case enable, disable, enableSelected, disableSelected, exportAll, exportSelected
+        case copyAll, copySelected, check, groupByDomain, paste
+    }
+
+    @ViewBuilder
+    private func moreMenu<Content: View, Label: View>(
+        selection: Bool, @ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label
+    ) -> some View {
+        if MenuModalPresentationPolicy.requiresDismissalSequencedChooser {
+            Button {
+                moreSequence.cancel()
+                selectionMenu = selection
+                showMoreMenu = true
+            } label: { label() }
+        } else {
+            Menu(content: content, label: label)
+        }
+    }
+
+    private var moreActions: [DismissalSequencedAction<MoreAction>] {
+        let selected = !model.selectedIDs.isEmpty
+        let check = DismissalSequencedAction(route: MoreAction.check, title: localized("來源配置驗證"),
+                                             systemImage: "stethoscope", isEnabled: model.canValidate)
+        if selectionMenu {
+            return [
+                .init(route: .enableSelected, title: localized("啟用選中"), systemImage: "checkmark.circle", isEnabled: selected),
+                .init(route: .disableSelected, title: localized("停用選中"), systemImage: "xmark.circle", isEnabled: selected),
+                check
+            ]
+        }
+        return [
+            .init(route: .enable, title: localized("全部啟用"), systemImage: "checkmark.circle"),
+            .init(route: .disable, title: localized("全部停用"), systemImage: "xmark.circle"),
+            .init(route: .exportSelected, title: localized("匯出選中"), systemImage: "square.and.arrow.up", isEnabled: selected),
+            .init(route: .exportAll, title: localized("匯出全部"), systemImage: "square.and.arrow.up", isEnabled: model.counts.total > 0),
+            .init(route: .copySelected, title: localized("複製選中到剪貼簿"), systemImage: "doc.on.doc", isEnabled: selected),
+            .init(route: .copyAll, title: localized("複製全部到剪貼簿"), systemImage: "doc.on.doc.fill", isEnabled: model.counts.total > 0),
+            check,
+            .init(route: .groupByDomain, title: localized("按域名分組"), systemImage: "globe"),
+            .init(route: .paste, title: localized("粘貼源"), systemImage: "doc.on.clipboard")
+        ]
+    }
+
+    private func performAfterDismissal() {
+        guard let action = moreSequence.consumeAfterDismissal(), !readFailed else { return }
+        switch action {
+        case .enable: enableAll()
+        case .disable: disableAll()
+        case .enableSelected: enableSelected()
+        case .disableSelected: disableSelected()
+        case .copyAll: copyAllToPasteboard()
+        case .copySelected: copySelectedToPasteboard()
+        case .check: presentCheckOptions()
+        case .groupByDomain: showGroupByDomainConfirm = true
+        case .paste: addFlow.pasteFromClipboard()
+        case .exportAll, .exportSelected:
+            let selected = action == .exportSelected
+            let ids = model.selectedIDs
+            let sources = selected ? store.sources.filter { ids.contains($0.id) } : store.sources
+            guard !sources.isEmpty else { return }
+            let name = selected ? localized("選中來源配置") : localized("全部來源配置")
+            let file = BookSourceExportFile(filename: BookSourceExportFile.filename(for: name), sources: sources)
+            pendingExport = PendingShareExport(title: selected ? localized("匯出選中") : localized("匯出全部"),
+                                               name: file.filename, item: file)
+        }
     }
 
     private func presentCheckOptions() {

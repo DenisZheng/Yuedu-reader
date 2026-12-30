@@ -76,6 +76,39 @@ final class EdgeTTSSettingsUITests: XCTestCase {
     }
 
     @MainActor
+    func testSharedIDDeletionCountsRowsAndAllowsCancellation() throws {
+        let app = XCUIApplication()
+        let json = #"[{"id":"fixture-pair","name":"Voice A","urlTemplate":"https://example.invalid/a","headers":{}},{"id":"fixture-pair","name":"Voice B","urlTemplate":"https://example.invalid/b","headers":{}}]"#
+        let hex = Data(json.utf8).map { String(format: "%02x", $0) }.joined()
+        app.launchArguments = ["-no-official-modules", "-onboarding.completed", "YES",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                               "-yd_imported_tts_sources", "<\(hex)>"]
+        app.launch()
+        openSettings(app)
+        let select = app.buttons["Select All"].firstMatch
+        XCTAssertTrue(select.waitForExistence(timeout: 10))
+        let voices = app.descendants(matching: .any).matching(identifier: "tts_imported_fixture-pair")
+        for _ in 0..<4 where voices.count < 2 { app.swipeUp() }
+        XCTAssertEqual(voices.count, 2)
+        select.tap()
+        XCTAssertEqual(select.value as? String, "2/2")
+        let remove = app.buttons["Delete"].firstMatch
+        remove.tap()
+        let prompt = app.alerts.staticTexts["Delete 2 voice engines?"].firstMatch
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        app.alerts.buttons["Cancel"].tap()
+        XCTAssertEqual(select.value as? String, "2/2")
+        remove.tap()
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        app.alerts.buttons["Delete"].tap()
+        XCTAssertEqual(select.value as? String, "0/0")
+        let empty = app.staticTexts["No Voice Engines"].firstMatch
+        for _ in 0..<4 where !empty.exists { app.swipeUp() }
+        XCTAssertTrue(empty.waitForExistence(timeout: 5))
+        XCTAssertEqual(voices.count, 0)
+    }
+
+    @MainActor
     private func seedImportedVoices(_ app: XCUIApplication) {
         let json = #"[{"id":"fixture-account","name":"小米 MiMo TTS","urlTemplate":"@js:fixture-account","headers":{},"loginUi":"[]"},{"id":"fixture-simple","name":"納米 AI TTS","urlTemplate":"https://example.invalid/tts","headers":{}}]"#
         let hex = Data(json.utf8).map { String(format: "%02x", $0) }.joined()

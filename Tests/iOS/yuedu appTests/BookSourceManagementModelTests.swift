@@ -185,6 +185,23 @@ struct BookSourceManagementModelTests {
         #expect(model.items == [.header, .source(a.id)])
     }
 
+    @Test("无启用书源时，只有明确选中书源才允许验证")
+    func validationTargets() async throws {
+        var source = Self.source("未启用")
+        source.enabled = false
+        let harness = try await Harness(sources: [source], validates: false)
+        defer { harness.remove() }
+        let model = harness.model
+        #expect(!model.canValidate)
+        model.toggleSelection(source.id)
+        #expect(model.canValidate)
+        model.toggleSelection(source.id)
+        #expect(!model.canValidate)
+        harness.store.toggle(id: source.id)
+        await Self.mainQueueTurn()
+        #expect(model.canValidate)
+    }
+
     @Test("library edits land in one rebuild after the edit has finished")
     func libraryEditsRebuildOnce() async throws {
         let harness = try await Harness(validates: false)

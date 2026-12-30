@@ -30,6 +30,7 @@ struct TTSSettingsView: View {
         DismissalSequencedPresentation<TTSImportPresentationRoute>()
     @State private var searchText = ""
     @State private var selectedSourceIds: Set<String> = []
+    @State private var pendingDeletion: [ImportedTTSSource] = []
     @State private var loginSource: ImportedTTSSource?
     /// Web login asked for from the login form. Retained until that form is really gone —
     /// same presentation boundary the import chooser above already respects.
@@ -168,6 +169,20 @@ struct TTSSettingsView: View {
                 onCancel: { pendingSourceReview = nil }
             )
         }
+        .alert(localized("刪除"), isPresented: Binding(
+            get: { !pendingDeletion.isEmpty },
+            set: { if !$0 { pendingDeletion = [] } }
+        ), presenting: pendingDeletion) { sources in
+            Button(localized("刪除"), role: .destructive) {
+                let ids = Set(sources.map(\.id))
+                // 确认期间发生导入时，不连带删除新来的同 ID 语音源。
+                guard ImportedTTSSource.matching(ids, in: gs.importedTTSSources) == sources else { return }
+                deleteSources(ids)
+            }
+            Button(localized("取消"), role: .cancel) {}
+        } message: { sources in
+            Text(String(format: localized("確定要刪除 %d 個語音源嗎？"), sources.count))
+        }
         .alert(
             localized("語音源設定"),
             isPresented: Binding(
@@ -292,7 +307,7 @@ struct TTSSettingsView: View {
                         .foregroundStyle(DSColor.textSecondary)
                         .frame(minHeight: DSLayout.minimumTapTarget)
                 } else {
-                    ForEach(filteredSources) { source in
+                    ForEach(filteredSources, id: \.importIdentityKey) { source in
                         sourceRow(source)
                     }
                 }
@@ -441,7 +456,8 @@ struct TTSSettingsView: View {
     }
 
     private var bottomToolbar: some View {
-        HStack(spacing: 0) {
+        let selected = ImportedTTSSource.matching(selectedSourceIds, in: gs.importedTTSSources)
+        return HStack(spacing: 0) {
             Button {
                 toggleSelectAll()
             } label: {
@@ -456,7 +472,7 @@ struct TTSSettingsView: View {
                             ? DSColor.accent : Color(UIColor.systemGray3)
                     )
                     .accessibilityHidden(true)
-                    Text(String(format: localized("全選(%1$d/%2$d)"), selectedSourceIds.count, gs.importedTTSSources.count))
+                    Text(String(format: localized("全選(%1$d/%2$d)"), selected.count, gs.importedTTSSources.count))
                         .font(DSFont.fixed(size: 13))
                         .foregroundColor(DSColor.textPrimary)
                 }
@@ -464,7 +480,7 @@ struct TTSSettingsView: View {
             .buttonStyle(.plain)
             .padding(.leading, 16)
             .accessibilityLabel(localized("全選"))
-            .accessibilityValue("\(selectedSourceIds.count)/\(gs.importedTTSSources.count)")
+            .accessibilityValue("\(selected.count)/\(gs.importedTTSSources.count)")
 
             Spacer()
 
@@ -485,7 +501,7 @@ struct TTSSettingsView: View {
             Spacer().frame(width: 10)
 
             Button(role: .destructive) {
-                deleteSelectedSources()
+                pendingDeletion = selected
             } label: {
                 Text(localized("刪除"))
                     .font(DSFont.fixed(size: 13))
@@ -496,7 +512,7 @@ struct TTSSettingsView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
-            .disabled(selectedSourceIds.isEmpty)
+            .disabled(selected.isEmpty)
 
             Spacer().frame(width: 10)
 
@@ -785,19 +801,16 @@ struct TTSSettingsView: View {
     }
 
     private func deleteSource(_ source: ImportedTTSSource) {
-        gs.importedTTSSources.removeAll { $0.id == source.id }
-        selectedSourceIds.remove(source.id)
-        LoginManager.shared.clearLogin(sourceUrl: source.id)
-        if isSelected(source) {
-            gs.httpTtsUrlTemplate = ""
-            gs.httpTtsHeaders = [:]
-            testCoordinator.stop(reason: "deleted selected source")
+        let ids: Set<String> = [source.id]
+        let sources = ImportedTTSSource.matching(ids, in: gs.importedTTSSources)
+        if sources.count > 1 {
+            pendingDeletion = sources
+        } else if sources.first == source {
+            deleteSources(ids)
         }
     }
 
-    private func deleteSelectedSources() {
-        let selected = selectedSourceIds
-        guard !selected.isEmpty else { return }
+    private func deleteSources(_ selected: Set<String>) {
         let deletingActiveSource = gs.importedTTSSources.contains {
             selected.contains($0.id) && isSelected($0)
         }
@@ -805,7 +818,7 @@ struct TTSSettingsView: View {
             LoginManager.shared.clearLogin(sourceUrl: id)
         }
         gs.importedTTSSources.removeAll { selected.contains($0.id) }
-        selectedSourceIds.removeAll()
+        selectedSourceIds.subtract(selected)
         if deletingActiveSource {
             gs.httpTtsUrlTemplate = ""
             gs.httpTtsHeaders = [:]

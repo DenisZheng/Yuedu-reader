@@ -19,6 +19,17 @@ struct TTSSourceImportTests {
         )
     }
 
+    @Test("同 ID 的语音源独立显示，删除前按实际行数确认")
+    func sharedIDDeletion() {
+        let a = ImportedTTSSource(name: "甲", urlTemplate: "https://example.invalid/a", sourceID: "group")
+        let b = ImportedTTSSource(name: "乙", urlTemplate: "https://example.invalid/b", sourceID: "group")
+        let c = ImportedTTSSource(name: "丙", urlTemplate: "https://example.invalid/c", sourceID: "other")
+        #expect(a.importIdentityKey != b.importIdentityKey)
+        #expect(ImportedTTSSource.matching([a.id], in: [a, b, c]) == [a, b])
+        #expect(ImportedTTSSource.matching([], in: [a, b, c]).isEmpty)
+        #expect(ImportedTTSSource.matching([c.id], in: [a, b, c]) == [c])
+    }
+
     // MARK: Merge
 
     /// The defect this covers: the old merge was

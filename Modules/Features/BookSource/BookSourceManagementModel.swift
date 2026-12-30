@@ -51,6 +51,9 @@ final class BookSourceManagementModel: ObservableObject {
     /// Always a subset of the current page's filter: switching pages clears it, and a
     /// validation result that moves a source off the page drops it. Searching does not.
     @Published private(set) var selectedIDs: Set<UUID> = []
+
+    // 选中时可以验证已停用的源，否则只验证启用的源。
+    var canValidate: Bool { !selectedIDs.isEmpty || counts.enabled > 0 }
     /// The current page: the validation filter plus the search text.
     @Published private(set) var pageCount = 0
     @Published private(set) var pageSelectedCount = 0
