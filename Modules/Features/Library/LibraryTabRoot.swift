@@ -115,6 +115,7 @@ struct LibraryTabRoot: View {
             .exploreRouteDestinations(openBrowser: { browserEntry = BrowserEntryPresentation(entry: $0) })
             .remoteLibraryDestinations()
             .publicLibraryDestinations()
+            .detailReaderDestinations()
             .navigationDestination(isPresented: $showsRemoteLibrarySettings) {
                 RemoteLibrarySettingsView()
             }
@@ -141,6 +142,7 @@ struct LibraryTabRoot: View {
             }
             .environmentObject(store)
         }
+        .detailReaders(on: $path)
         .environment(\.openPublicLibraryBooks) { selection in
             if let book = selection.selectedBook { path.append(WorkDetailRoute(book)) }
         }

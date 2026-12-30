@@ -34,6 +34,8 @@ struct OnlineBookView: View {
     /// On 作品詳情, the work's versions: 換源 lists the others first, and picking one switches
     /// the page to it (unified library 5f-3). `nil` elsewhere.
     private let workVersions: BookDetailInfoChoice?
+    private let readerStack: DetailReaderStack?
+    @State private var readerPage: DetailReaderPage?
     /// On 作品詳情, the work's series fanned behind the cover, as the work's own page draws it
     /// (`SeriesCoverFan`). `nil` elsewhere.
     private let seriesFan: SeriesFan?
@@ -98,8 +100,10 @@ struct OnlineBookView: View {
         onContinueReading: ((Int?) -> Void)? = nil,
         onSourceKindChange: ((BookOrigin) -> Void)? = nil,
         workVersions: BookDetailInfoChoice? = nil,
-        seriesFan: SeriesFan? = nil
+        seriesFan: SeriesFan? = nil,
+        readerStack: DetailReaderStack? = nil
     ) {
+        self.readerStack = readerStack
         self.searchBook = nil
         self.sourceSwitchBookId = sourceSwitchBookId
         self.onRemoveFromShelf = onRemoveFromShelf
@@ -122,8 +126,10 @@ struct OnlineBookView: View {
         onContinueReading: ((Int?) -> Void)? = nil,
         onSourceKindChange: ((BookOrigin) -> Void)? = nil,
         workVersions: BookDetailInfoChoice? = nil,
-        seriesFan: SeriesFan? = nil
+        seriesFan: SeriesFan? = nil,
+        readerStack: DetailReaderStack? = nil
     ) {
+        self.readerStack = readerStack
         self.searchBook = searchBook
         self.sourceSwitchBookId = sourceSwitchBookId
         self.onRemoveFromShelf = onRemoveFromShelf
@@ -431,6 +437,7 @@ struct OnlineBookView: View {
             }
         }
         .onAppear {
+            readerStack?.pageAppeared($readerPage)
             checkAlreadyInShelf()
             if chapters.isEmpty { Task { await loadTOC() } }
         }
@@ -1102,7 +1109,11 @@ struct OnlineBookView: View {
                 showReader = true
                 return
             }
-            pushed = .reader(targetBookId)
+            if let readerStack {
+                readerStack.push(.book(targetBookId), from: readerPage, onClose: readerDidClose)
+            } else {
+                pushed = .reader(targetBookId)
+            }
             openingReader = false
         }
     }

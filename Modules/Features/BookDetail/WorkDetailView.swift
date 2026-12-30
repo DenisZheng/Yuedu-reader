@@ -83,6 +83,9 @@ struct WorkDetailView: View {
     /// Set when a reader opened the page: only the version it reads is shown (decision 32:
     /// the work's other copies are not versions of it, and reading one would stack a reader).
     let readerContext: WorkDetailReaderContext?
+    // 仅按值入栈的详情页共享路径，按 item 打开的子页继续用自己的导航。
+    let readerStack: DetailReaderStack?
+    @State private var readerPage: DetailReaderPage?
     /// Set when 搜索 opened the page (5f-4c, unified search 4c-3): each book-source version's
     /// result, by node key, frozen at the tap. Such a version's page keeps its result's origins
     /// for 換源, as the result's own page did.
@@ -136,7 +139,9 @@ struct WorkDetailView: View {
     @State private var versionsRevision = 0
 
     init(route: WorkDetailRoute, onRemoveFromShelf: (() -> Void)? = nil, readerContext: WorkDetailReaderContext? = nil,
-         searchResults: [SourceItemKey: SearchBook] = [:], searchVersions: [WorkDetailRoute] = []) {
+         searchResults: [SourceItemKey: SearchBook] = [:], searchVersions: [WorkDetailRoute] = [],
+         readerStack: DetailReaderStack? = nil) {
+        self.readerStack = readerStack
         self.route = route
         self.onRemoveFromShelf = onRemoveFromShelf
         self.readerContext = readerContext
@@ -253,7 +258,8 @@ struct WorkDetailView: View {
                 shelfCopyId: version.shelfCopyID,
                 onRemoveFromShelf: { leftShelf(version) },
                 workVersions: versionChoice(version),
-                seriesFan: seriesFan
+                seriesFan: seriesFan,
+                readerStack: readerStack
             )
             .environmentObject(store)
             // Never the shelf's card coordinator: closing a reader onto a pushed page through
@@ -314,10 +320,11 @@ struct WorkDetailView: View {
                 BookDetailInfoSection(items: infoItems)
             }
         }
+        .onAppear { readerStack?.pageAppeared($readerPage) }
         .onChange(of: pushed) { previous, current in
             // Back from a reader, by its close button or a swipe: offer what was read to the shelf.
-            guard current == nil, let previous, let id = readCopyID(previous) else { return }
-            shelvePrompt = ReaderShelvePrompt.copy(id, in: store)
+            guard current == nil, let previous else { return }
+            offerToShelve(readCopyID(previous))
         }
         // A source copy whose work is already on the shelf joins that book (one book per work,
         // `ShelfWorkService.shelveReadCopy`); every other copy just goes on the shelf.
@@ -476,7 +483,7 @@ struct WorkDetailView: View {
             await ReadingChapterPlace(store: store, positionStore: dependencies.readingPositionStore)
                 .open(atChapter: chapter.index, bookId: bookID)
             if opensAudiobookPlayer(bookID) { return }
-            pushed = .reader(bookID, target.fragment == nil ? nil : target)
+            pushReader(bookID, at: target.fragment == nil ? nil : target)
         }
     }
 
@@ -1084,7 +1091,11 @@ struct WorkDetailView: View {
                 openCopy(book.id)
                 return
             }
-            pushed = .aozoraReader(work)
+            if let readerStack {
+                readerStack.push(.aozora(work), from: readerPage) { offerToShelve(readCopyID(.aozoraReader(work))) }
+            } else {
+                pushed = .aozoraReader(work)
+            }
         case .gutenberg:
             if let book = shelfCopy(of: version) {
                 openCopy(book.id)
@@ -1131,7 +1142,20 @@ struct WorkDetailView: View {
             return
         }
         if opensAudiobookPlayer(id) { return }
-        pushed = .reader(id)
+        pushReader(id)
+    }
+
+    private func pushReader(_ id: UUID, at target: ReaderTOCTarget? = nil) {
+        if let readerStack {
+            readerStack.push(.book(id, target), from: readerPage) { offerToShelve(id) }
+        } else {
+            pushed = .reader(id, target)
+        }
+    }
+
+    private func offerToShelve(_ id: UUID?) {
+        guard let id else { return }
+        shelvePrompt = ReaderShelvePrompt.copy(id, in: store)
     }
 
     /// An audiobook's player grows out of the now-playing bar, as Apple Books opens one, rather

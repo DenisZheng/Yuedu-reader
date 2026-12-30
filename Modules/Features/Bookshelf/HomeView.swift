@@ -269,6 +269,7 @@ private struct BookshelfContentView: View {
     /// 作品詳情 from a book's •••, the shelf's one item destination (iOS 17 guardrail 12,
     /// `Technotes/iOS17SearchWatchdogPostmortem.md`).
     @State private var shelfWork: WorkDetailRoute? = nil
+    @State private var shelfPath = NavigationPath()
     @State private var editMode = EditMode.inactive
     /// The group's page in view on the shelf; `""` is 全部.
     @State private var selectedGroup: String = ""
@@ -644,7 +645,7 @@ private struct BookshelfContentView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $shelfPath) {
             AdaptiveContentContainer(maxWidth: DSLayout.readableShelfWidth) {
                 Group {
                     if store.books.isEmpty {
@@ -661,6 +662,7 @@ private struct BookshelfContentView: View {
             .animation(DSAnimation.standard, value: store.books.isEmpty)
             .rootTabTitle(localized("書架"), onScroll: .fadesTitle)
             .toolbar { shelfToolbar(addsBooks: true) }
+            .detailReaderDestinations()
             .navigationDestination(for: BookshelfNavigationRoute.self) { route in
                 switch route {
                 case .search:
@@ -824,6 +826,7 @@ private struct BookshelfContentView: View {
             }
             #endif
         }
+        .detailReaders(on: $shelfPath)
         .task(id: shareableFilesRequest) { await refreshShareableFiles() }
         .task(id: unreadChaptersRequest) { await refreshUnreadChapters() }
         .bookTXTExport($txtExport)

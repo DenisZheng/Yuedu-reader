@@ -13,6 +13,7 @@ extension View {
 }
 
 private struct ExploreRouteDestinations: ViewModifier {
+    @Environment(\.detailReaderStack) private var detailReaderStack
     let openBrowser: (BrowserEntry) -> Void
     @EnvironmentObject private var store: BookStore
     @ObservedObject private var sourceStore = BookSourceStore.shared
@@ -41,7 +42,7 @@ private struct ExploreRouteDestinations: ViewModifier {
                 deletedSourceState
             }
         case .book(let book):
-            OnlineBookDetailDestination(.book(book)).environmentObject(store)
+            OnlineBookDetailDestination(.book(book), readerStack: detailReaderStack).environmentObject(store)
         case .sourceCategory(let reference):
             if let source = reference.source, let item = reference.cardItem {
                 DiscoverCategoryView(

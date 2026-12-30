@@ -25,6 +25,7 @@ extension View {
 }
 
 private struct RemoteLibraryDestinations: ViewModifier {
+    @Environment(\.detailReaderStack) private var detailReaderStack
     func body(content: Content) -> some View {
         content
             .navigationDestination(for: OPDSFeedRoute.self) { route in
@@ -37,7 +38,7 @@ private struct RemoteLibraryDestinations: ViewModifier {
                 WebDAVDirectoryView(route: route)
             }
             .navigationDestination(for: WorkDetailRoute.self) { route in
-                WorkDetailView(route: route)
+                WorkDetailView(route: route, readerStack: detailReaderStack)
             }
     }
 }

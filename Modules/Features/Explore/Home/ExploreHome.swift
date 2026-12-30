@@ -201,6 +201,7 @@ private struct ExploreHomeRoot: View {
                 .homeEditDestinations()
                 .remoteLibraryDestinations()
                 .publicLibraryDestinations()
+                .detailReaderDestinations()
             } else {
                 // The source library is still being read (about a second at 50 000 sources); the
                 // home's default sections depend on whether it holds any, and are saved for good
@@ -226,6 +227,7 @@ private struct ExploreHomeRoot: View {
         }
         // The store's card carousel is off the home for now (Phase 5 plan, decision 27): a store
         // page's book opens 作品詳情 as the home's cards do. `PublicLibraryBookSheet` stays.
+        .detailReaders(on: $path)
         .environment(\.openPublicLibraryBooks) { selection in
             if let book = selection.selectedBook { path.append(WorkDetailRoute(book)) }
         }
