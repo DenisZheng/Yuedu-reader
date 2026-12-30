@@ -1,6 +1,6 @@
 # Yuedu
 
-> This repository is the independent, unofficial iOS fork **LegadoPro**, based on Yuedu Reader. Earlier version [3.0.6 (build 11)](docs/release-notes/legadopro-3.0.6.md) added RSS date parsing and per-feed sorting, privacy controls for search and reading history, private sources and groups, temporary privacy mode, and biometric locking. See the [current project status](docs/legado-alignment/STATUS.md) for verified scope. [3.0.7 (build 12)](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7) adds manual folder snapshot backup and restore for local TXT and regular EPUB books via Files (including iCloud Drive), without a private iCloud container entitlement. CloudKit automatic sync remains paused.
+> This repository is the independent, unofficial iOS fork **LegadoPro**, based on Yuedu Reader. Earlier version [3.0.6 (build 11)](docs/release-notes/legadopro-3.0.6.md) added RSS date parsing and per-feed sorting, privacy controls for search and reading history, private sources and groups, temporary privacy mode, and biometric locking. See the [current project status](docs/legado-alignment/STATUS.md) for verified scope. [3.0.7 (build 12)](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7) added manual folder snapshot backup and restore for local TXT and regular EPUB books via Files (including iCloud Drive), without a private iCloud container entitlement. CloudKit automatic sync remains paused. [3.0.8 (build 13)](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8) upgrades the reading engine and improves EPUB recovery. In chapters with complex tables, older bookmarks and highlights may point to different text.
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7">
-    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.7-2ea44f?logo=github" alt="GitHub Release 3.0.7">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.8-2ea44f?logo=github" alt="GitHub Release 3.0.8">
   </a>
   <a href="https://iosdevweekly.com/issues/751">
     <img src="https://img.shields.io/badge/Featured%20in-iOS%20Dev%20Weekly%20%23751-FF6600" alt="Featured in iOS Dev Weekly #751">
@@ -43,11 +43,11 @@ Yuedu is an open-source reading application focused on a high-quality local and 
 
 ## Download
 
-**Current version: LegadoPro 3.0.7 (build 12)**
+**Current version: LegadoPro 3.0.8 (build 13)**
 
-- [GitHub Release and release notes](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)
-- [Download unsigned IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.7/LegadoPro-unsigned.ipa)
-- [SHA-256 checksum](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.7/LegadoPro-unsigned.ipa.sha256)
+- [GitHub Release and release notes](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8)
+- [Download unsigned IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.8/LegadoPro-unsigned.ipa)
+- [SHA-256 checksum](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.8/LegadoPro-unsigned.ipa.sha256)
 
 The IPA is unsigned and must be signed with your own certificate and provisioning profile before installation. It is not an App Store, Ad Hoc, or TestFlight package. Verify the download with `shasum -a 256 -c LegadoPro-unsigned.ipa.sha256`.
 

@@ -1,6 +1,6 @@
 # Yuedu
 
-> 当前仓库是基于 Yuedu Reader 的独立、非官方 iOS Fork **LegadoPro**。[3.0.6（11）更新说明](docs/release-notes/legadopro-3.0.6.md)涵盖 RSS 日期解析与源内排序、搜索／阅读历史隐私控制、私密源与分组、临时隐私模式及生物识别锁。[3.0.7（12）更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)：新增通过系统「文件」选择文件夹的本地 TXT、普通 EPUB 手动快照备份和恢复（可选 iCloud Drive），无需 iCloud 私有容器 entitlement；CloudKit 自动同步仍暂停。本 Fork 的未签名 IPA 请从 [GitHub Release](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7) 获取，安装前需要自行签名。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。
+> 当前仓库是基于 Yuedu Reader 的独立、非官方 iOS Fork **LegadoPro**。[3.0.6（11）更新说明](docs/release-notes/legadopro-3.0.6.md)涵盖 RSS 日期解析与源内排序、搜索／阅读历史隐私控制、私密源与分组、临时隐私模式及生物识别锁。[3.0.7（12）更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)：新增通过系统「文件」选择文件夹的本地 TXT、普通 EPUB 手动快照备份和恢复（可选 iCloud Drive），无需 iCloud 私有容器 entitlement；CloudKit 自动同步仍暂停。[3.0.8（13）更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8)：升级阅读核心，改进 EPUB 恢复。含复杂表格的章节中，旧书签和批注可能指向不同文字。本 Fork 的未签名 IPA 请从 [GitHub Release](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8) 获取，安装前需要自行签名。验证范围见[项目当前状态](docs/legado-alignment/STATUS.md)。
 
 <p align="center">
   <img src="Resources/Assets.xcassets/AppIcon.appiconset/AppIcon_1024_white_no_alpha.png" width="112" alt="Yuedu">
@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7">
-    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.7-2ea44f?logo=github" alt="GitHub Release 3.0.7">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.8-2ea44f?logo=github" alt="GitHub Release 3.0.8">
   </a>
   <a href="https://iosdevweekly.com/issues/751">
     <img src="https://img.shields.io/badge/iOS%20Dev%20Weekly-%23751%20收录-FF6600" alt="获 iOS Dev Weekly #751 收录">
@@ -100,7 +100,7 @@ open Yuedu-Reader.xcodeproj
 - **来源配置（Legado 格式）指南：** [简体中文总览](docs/book-source/quickstart.zh-Hans.md) · [规则语法速查](docs/book-source/rule-syntax.zh-Hans.md) · [与 Legado 的差异](docs/book-source/legado-differences.zh-Hans.md) · [常见症状对照表](docs/book-source/troubleshooting.zh-Hans.md) — 导入、五阶段验证、规则调试器、语法速查、与 Legado 的差异、症状→解法对照。
 - **模块：** [模組開發文件](docs/modules/README.md)（繁体中文）— 清单、搜索、ISBN 补资料与在 App 内阅读背后的 JSON 格式。内置官方模块用的是同一种格式，也可以直接当范例看。
 - **电量 SVG 模板：** [简体中文](docs/reader-overlay/BatterySVG.zh-Hans.md) · [繁體中文](docs/reader-overlay/BatterySVG.zh-Hant.md) · [English](docs/reader-overlay/BatterySVG.en.md) — 模板格式、动态标记、支持的 SVG 子集与导入故障排查。
-- **更新日志：** [3.0.7](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7) · [3.0.6](docs/release-notes/legadopro-3.0.6.md) · [3.0.1](docs/release-notes/3.0.1.md) · [3.0.0](docs/release-notes/3.0.0.md)（繁体中文）
+- **更新日志：** [3.0.8](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8) · [3.0.7](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7) · [3.0.6](docs/release-notes/legadopro-3.0.6.md) · [3.0.1](docs/release-notes/3.0.1.md) · [3.0.0](docs/release-notes/3.0.0.md)（繁体中文）
 
 ### 开发者参考
 

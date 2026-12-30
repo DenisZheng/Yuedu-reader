@@ -17,8 +17,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7">
-    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.7-2ea44f?logo=github" alt="GitHub Release 3.0.7">
+  <a href="https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8">
+    <img src="https://img.shields.io/badge/GitHub%20Release-3.0.8-2ea44f?logo=github" alt="GitHub Release 3.0.8">
   </a>
   <img src="https://img.shields.io/badge/iOS-17.0%2B-000000?logo=apple" alt="iOS 17.0+">
   <img src="https://img.shields.io/badge/Swift-6-orange?logo=swift" alt="Swift 6">
@@ -44,11 +44,11 @@ LegadoPro 面向习惯使用中文网络书源的阅读用户，将本地阅读�
 
 ## 下载
 
-**当前版本：LegadoPro 3.0.7（构建号 12）**
+**当前版本：LegadoPro 3.0.8（构建号 13）**
 
-- [GitHub Release 与更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)
-- [下载未签名 IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.7/LegadoPro-unsigned.ipa)
-- [下载 SHA-256 校验文件](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.7/LegadoPro-unsigned.ipa.sha256)
+- [GitHub Release 与更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8)
+- [下载未签名 IPA](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.8/LegadoPro-unsigned.ipa)
+- [下载 SHA-256 校验文件](https://github.com/DenisZheng/Yuedu-reader/releases/download/legadopro-v3.0.8/LegadoPro-unsigned.ipa.sha256)
 
 当前 Release 提供未签名 IPA。安装到 iPhone/iPad 前需要使用自己的证书和 provisioning profile 完成签名；它不是可直接安装的 App Store、Ad Hoc 或 TestFlight 包。下载后可在文件所在目录运行：
 
@@ -61,6 +61,7 @@ shasum -a 256 -c LegadoPro-unsigned.ipa.sha256
 - **[简体中文完整说明](README.zh-Hans.md)**：功能细节、构建方法、书源指南和开发文档。
 - [繁體中文說明](README.zh-Hant.md)
 - [项目当前状态与验证范围](docs/legado-alignment/STATUS.md)
+- [3.0.8 更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.8)
 - [3.0.7 更新说明](https://github.com/DenisZheng/Yuedu-reader/releases/tag/legadopro-v3.0.7)
 - [3.0.6 更新说明](docs/release-notes/legadopro-3.0.6.md)
 - [Legado 书源使用指南](docs/book-source/quickstart.zh-Hans.md)
