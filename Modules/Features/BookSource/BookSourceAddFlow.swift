@@ -345,7 +345,9 @@ private struct BookSourceAddFlowPresentations: ViewModifier {
             .sheet(isPresented: $flow.showsEditor) {
                 AdaptiveSheetContainer(maxWidth: DSLayout.readableExpandedWidth) {
                     BookSourceEditView(source: BookSource()) { source in
-                        flow.store.add(source)
+                        if !flow.store.add(source) {
+                            flow.message = .init(isError: true, text: localized("無法讀取來源配置資料"))
+                        }
                     }
                 }
             }

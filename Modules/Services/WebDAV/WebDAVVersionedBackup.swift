@@ -252,8 +252,7 @@ struct WebDAVProductionLocalData: WebDAVBackupLocalData {
     func export(_ category: WebDAVBackupCategory) async throws -> Data? {
         if category == .bookSources, fileOverrides.isEmpty {
             let sources = await MainActor.run { BookSourceStore.shared }
-            await sources.waitUntilLoaded()
-            await sources.queuedWritesLanded()
+            try await sources.persistPendingChanges()
         }
         switch category {
         case .rss:
@@ -459,8 +458,7 @@ struct WebDAVProductionLocalData: WebDAVBackupLocalData {
             await BookStore.queuedWritesLanded()
             if staged.contains(where: { $0.0 == .bookSources }) {
                 let sources = await MainActor.run { BookSourceStore.shared }
-                await sources.waitUntilLoaded()
-                await sources.queuedWritesLanded()
+                try await sources.persistPendingChanges()
             }
         }
         let files = staged.filter { $0.0 != .rss }

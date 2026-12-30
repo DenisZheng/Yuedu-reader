@@ -1486,7 +1486,7 @@ final class ICloudSyncManager: ObservableObject {
 
     private func reloadRestoredLocalData() async {
         await boundBookStore?.reloadFromDisk()
-        BookSourceStore.shared.reloadFromDisk()
+        await BookSourceStore.shared.reloadFromDisk()
         ReplaceRuleStore.shared.reloadFromDisk()
     }
 

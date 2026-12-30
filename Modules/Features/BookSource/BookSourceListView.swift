@@ -9,6 +9,8 @@ struct BookSourceListView: View {
     /// Not observed: everything the screen draws from the library comes from `model`, which
     /// rebuilds once per library change instead of once per render.
     private let store: BookSourceStore
+    @State private var readFailed = false
+    @State private var retryingRead = false
     @StateObject private var model: BookSourceManagementModel
     @Bindable private var gs = GlobalSettings.shared
     @State private var editingSource: BookSource? = nil
@@ -133,15 +135,30 @@ struct BookSourceListView: View {
     var body: some View {
         AdaptiveSheetContainer(maxWidth: DSLayout.readableWideWidth) {
                 VStack(spacing: 0) {
-                    if model.counts.total == 0 {
+                    if readFailed {
+                        ContentUnavailableView {
+                            Label(localized("無法讀取來源配置資料"), systemImage: "exclamationmark.triangle")
+                        } actions: {
+                            Button(localized("重試")) {
+                                retryingRead = true
+                                Task {
+                                    await store.reloadFromDisk()
+                                    readFailed = store.readFailed
+                                    retryingRead = false
+                                }
+                            }
+                            .disabled(retryingRead)
+                        }
+                    } else if model.counts.total == 0 {
                         emptyView
                     } else {
                         sourceList
                     }
 
-                    Divider()
-
-                    bottomToolbar
+                    if !readFailed {
+                        Divider()
+                        bottomToolbar
+                    }
                 }
             }
             // While searching, the toolbar stays at the bottom under the keyboard, as in 郵件
@@ -161,9 +178,11 @@ struct BookSourceListView: View {
                 placement: .navigationBarDrawer(displayMode: .always),
                 prompt: localized("搜索來源配置")
             )
+            .onReceive(store.sourcesPublisher) { _ in readFailed = store.readFailed }
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     BookSourceAddToolbarControl(flow: addFlow)
+                        .disabled(readFailed)
                     Menu {
                         Button {
                             enableAll()
@@ -230,6 +249,7 @@ struct BookSourceListView: View {
                         Image(systemName: "ellipsis")
                     }
                     .accessibilityLabel(localized("更多"))
+                    .disabled(readFailed)
                 }
             }
             .bookSourceAddFlow(addFlow)

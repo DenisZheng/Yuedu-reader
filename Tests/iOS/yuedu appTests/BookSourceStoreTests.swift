@@ -6,6 +6,47 @@ import Testing
 @Suite("BookSourceStore", .serialized)
 @MainActor
 struct BookSourceStoreTests {
+    @Test("书源或置顶文件无法解码时，新增、导入和同步均不得覆盖原件")
+    func unreadableFilesStayIntact() async throws {
+        for broken in ["book_sources.json", "book_source_pins.json"] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let library = dir.appendingPathComponent("book_sources.json")
+            let pins = dir.appendingPathComponent("book_source_pins.json")
+            let original = makeSource(index: 11)
+            let bad = Data("{".utf8)
+            let sourcesData = broken == library.lastPathComponent ? bad : try JSONEncoder().encode([original])
+            let pinsData = broken == pins.lastPathComponent ? bad : try JSONEncoder().encode(
+                [original.id: SourcePinRecord(position: .top, originalIndex: 0)])
+            try sourcesData.write(to: library)
+            try pinsData.write(to: pins)
+            let store = BookSourceStore(directory: dir)
+            await store.waitUntilLoaded()
+            store.add(makeSource(index: 12))
+            #expect(throws: BookSourceStore.ImportError.self) {
+                try store.importSelected([makeSource(index: 13)], options: .direct)
+            }
+            #expect(!store.replaceSourcesFromSync([]))
+            await store.queuedWritesLanded()
+            #expect(try Data(contentsOf: library) == sourcesData)
+            #expect(try Data(contentsOf: pins) == pinsData)
+            #expect(store.readFailed)
+            #expect(!store.applyRestoredSources([]))
+            await #expect(throws: BookSourceStore.ImportError.self) {
+                try await store.persistPendingChanges()
+            }
+            try JSONEncoder().encode([original]).write(to: library)
+            try JSONEncoder().encode([UUID: SourcePinRecord]()).write(to: pins)
+            await store.reloadFromDisk()
+            #expect(!store.readFailed)
+            #expect(store.sources.map(\.id) == [original.id])
+            #expect(store.add(makeSource(index: 14)))
+            try await store.persistPendingChanges()
+            #expect(try JSONDecoder().decode([BookSource].self, from: Data(contentsOf: library)).count == 2)
+            try FileManager.default.removeItem(at: dir)
+        }
+    }
+
     @Test("batch delete removes selected sources and keeps the rest ordered")
     func batchDeleteRemovesSelectedSources() {
         let store = BookSourceStore.shared
