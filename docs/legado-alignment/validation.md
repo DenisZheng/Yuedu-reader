@@ -2584,3 +2584,40 @@ bash scripts/xctest.sh -- "${common[@]}" \
 - 界面联测：`Executed 8 tests, with 0 failures`，覆盖书架和探索恢复阅读、订阅树及方格搜索、搜索进行中及暂停时进入详情、三种排版跳章。界面联测后补了已读批删记录合并，由综合回归覆盖。以上测试命令均以 `** TEST SUCCEEDED **` 结束。
 - 本地日志：`.git/perf-fixes.rFvgcm/`，基线 `.git/performance-audit.mwzT0H/`。未做真机 Release Instruments、iOS 17、iPad 或系统冷启动文件投递实测。此前打包的无签名 3.0.5 (10) 不含本轮改动。
 - 回退：仅撤回相对 `dfd5e2bf` 的本轮模块、启动入口、对应测试和本节记录。启动入口与两库就绪逻辑一起回退；保留版本配置与本地源包，不需转换存储格式。
+
+## 上游修复与阅读体验（2026-12-30）
+
+以 `e8412a8c` 为起点，对照上游 `d33017f8`，应用层改动为 `22c0dba63` 到 `b51244bb4`。保留官方 YueduCoreText 0.55.3、混合排版、五个 Tab、私密书源与分组。未替换书源管理整页。书架已有 `pages.count > 1` 判断，无分组不显示单独的“全部”。
+
+环境：Xcode 27.2 (27B52)，iPhone 18 Pro Max 模拟器，iOS 27.2，`Reader-Fork-Dev` Debug。使用独立测试模拟器和临时样本。日志在本地 `.artifacts/intake-20261230/`。下列整合回归与各组有重叠，不能相加。
+
+| 日志名 | 结果和验证范围 |
+| --- | --- |
+| `book-green1` | 84 项通过。书源或置顶文件损坏时保护原件、重试、导入与 WebDAV 备份，播放器状态栏查询，OpenAI 参数和流式响应。 |
+| `layout-red2`、`layout-green1` | 旧代码的 `lateChapterKeepsCurrentLayout` 断言失败，缺少可显示的页面。修复后 41 项及 1 项隐藏 Tab 的界面测试通过。 |
+| `nav-1` | 导航 9 项及界面 2 项通过。用本地样本从探索和搜索进入详情，各打开正文并侧滑返回两轮。 |
+| `reader3` | 51 项通过。1×/2×/3× 翻页图与页面像素、双页和大图背景、底线和滚动片段、跨块选字和取消拖动、TXT 样文横直排与实际字号。 |
+| `management1`、`tts2` | 40 项和书源首次验证界面通过。语音源首次界面测试未滚到列表底部，找不到空状态。改为滚到导入区后单独重跑通过，验证同 ID 两行、提示 2 个、取消保留、确认后 0 行。 |
+| `integrated` | `Test run with 206 tests in 18 suites passed`，`** TEST SUCCEEDED **`，覆盖阅读进度、在线章节、切换排版、来源保护、私密分组和备份。 |
+
+整合回归命令（选择隔离的测试模拟器）：
+
+```bash
+export DEVELOPER_DIR="$(bash scripts/sim.sh xcode)" YUEDU_SCHEME=Reader-Fork-Dev
+export YUEDU_DEST="$(bash scripts/sim.sh dest)"
+suites=(
+  ReaderPresentationContractTests ReaderContinuousProgressTests ContinuousScrollRestoreTests
+  ReadingPositionSyncTests BrowserVerticalReaderRouteTests ReaderTapTurnStepTests
+  ReaderScrollPresentationTests ReaderViewModelChapterStateTests CoreTextScrollOnlineCacheTests
+  FolderSyncLibraryAdapterTests WebDAVVersionedBackupTests BookSourceStoreTests
+  PrivateSourcePrivacyTests BookSourceManagementModelTests ReaderRenderRefreshTests
+  ScrollTextSelectionTests ReaderSettingsPreviewPanelTests
+)
+selectors=()
+for suite in "${suites[@]}"; do selectors+=("-only-testing:yuedu appTests/$suite"); done
+bash scripts/xctest.sh -t 420 -- -jobs 5 -configuration Debug -onlyUsePackageVersionsFromResolvedFile "${selectors[@]}"
+ruby scripts/check_localizations.rb
+git diff --check e8412a8c..HEAD
+```
+
+五种语言 `Localizable.strings` 共 4549 个键，检查通过。未实测 iOS 17 的菜单关闭顺序、iPad、真机翻页内存峰值或真实 AI、WebDAV 服务。模拟器结果不代替这些验证。回退时按相反顺序撤回本节所列本地改动，无需更改核心依赖或迁移书库。
