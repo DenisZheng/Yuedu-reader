@@ -304,7 +304,7 @@ struct ContentView: View {
     @ViewBuilder
     private var tabView: some View {
         if #available(iOS 18.0, *) {
-            visibleTabsTabView
+            valueTabsTabView
         } else {
             // iOS 17's TabView keys each tab by its position, so showing or hiding a tab
             // rebuilds every tab after it — and a rebuilt NavigationStack gets a second
@@ -321,24 +321,43 @@ struct ContentView: View {
         }
     }
 
-    private var visibleTabsTabView: some View {
-        TabView(selection: Binding {
+    private var rootTabSelection: Binding<RootTabItem> {
+        Binding {
             selectedRootTab
         } set: { tab in
-            // Stamped as the tap lands: iOS 27 appears the tab's root before `onChange` runs.
             if tab == .library, selectedRootTab != .library { LibraryTabTiming.noteSelected() }
             selectedRootTab = tab
-        }) {
+        }
+    }
+
+    private func rootTabPage(for tab: RootTabItem) -> some View {
+        rootTabContent(for: tab)
+            .modifier(ThemedSurfaceBackground(
+                scope: AppearancePageBackgroundScope(rawValue: tab.rawValue) ?? .global
+            ))
+            .background { RootTabBarHider(visibility: rootTabBar) }
+    }
+
+    // 以稳定的 Tab 值识别页面，避免隐藏或重排时把原导航栏交给另一个控制器。
+    @available(iOS 18.0, *)
+    private var valueTabsTabView: some View {
+        TabView(selection: rootTabSelection) {
             ForEach(gs.visibleRootTabs) { tab in
-                rootTabContent(for: tab)
-                    .modifier(ThemedSurfaceBackground(
-                        scope: AppearancePageBackgroundScope(rawValue: tab.rawValue) ?? .global
-                    ))
-                    .background { RootTabBarHider(visibility: rootTabBar) }
+                Tab(value: tab) {
+                    rootTabPage(for: tab)
+                } label: {
+                    rootTabItemLabel(for: tab)
+                }
+            }
+        }
+    }
+
+    private var visibleTabsTabView: some View {
+        TabView(selection: rootTabSelection) {
+            ForEach(gs.visibleRootTabs) { tab in
+                rootTabPage(for: tab)
                     .tag(tab)
-                    .tabItem {
-                        rootTabItemLabel(for: tab)
-                    }
+                    .tabItem { rootTabItemLabel(for: tab) }
             }
         }
     }
