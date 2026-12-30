@@ -49,6 +49,7 @@ extension ReaderView {
                 },
                 onTap: { toggleReaderChrome() },
                 onUserScrollBegan: { hideReaderChromeForPageTurn() },
+                onScrollMotion: { readerSessionCoordinator?.navigator.noteScrollMotion() },
                 onProgressCommit: { position in
                     guard ReaderProgressSyncPolicy.canPublishIndexPosition(
                         isTXT: book?.resolvedPipelineKind == .txt, indexReady: txtIndexReady

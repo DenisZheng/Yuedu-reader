@@ -281,6 +281,7 @@ struct WebDAVRestoreVersionView: View {
     @State private var chosen: Set<WebDAVBackupCategory>
     @State private var confirming = false
     @State private var prepared: WebDAVPreparedRestore?
+    @State private var confirmedLegacyEPUBs = false
     @State private var result: String?
     @State private var operation: Operation?
     @State private var task: Task<Void, Never>?
@@ -335,14 +336,25 @@ struct WebDAVRestoreVersionView: View {
                     }
                 }
                 .interfaceSectionSurface()
+                if !preview.unverifiedEPUBs.isEmpty {
+                    Section {
+                        ForEach(preview.unverifiedEPUBs) { book in
+                            Text(book.title)
+                        }
+                        Toggle(localized("我已確認這些 EPUB 的版本相同"), isOn: $confirmedLegacyEPUBs)
+                    } footer: {
+                        Text(localized("備份缺少檔案校驗資料。版本不同可能讓書籤和批註指向錯誤段落。")).dsSectionFooter()
+                    }
+                    .interfaceSectionSurface()
+                }
             }
             Section {
                 if let operation {
                     ProgressView(localized(operation == .preview ? "正在讀取備份內容…" : "還原中…"))
                     Button(localized("取消"), role: .cancel) { task?.cancel() }
-                } else if currentPreview != nil {
+                } else if let preview = currentPreview {
                     Button(localized("還原所選分類"), role: .destructive) { confirming = true }
-                        .disabled(manager.isSyncing)
+                        .disabled(manager.isSyncing || (!preview.unverifiedEPUBs.isEmpty && !confirmedLegacyEPUBs))
                         .accessibilityIdentifier("webdav.restore.start")
                 } else {
                     Button(localized("預覽所選分類")) { previewSelection() }
@@ -373,7 +385,7 @@ struct WebDAVRestoreVersionView: View {
 
     private func summary(for contents: WebDAVRestoreContents) -> String {
         switch contents {
-        case .books(let count): String(format: localized("%d 本書的資料"), count)
+        case .books(let count), .booksWithUnverifiedEPUBs(let count, _): String(format: localized("%d 本書的資料"), count)
         case .bookSources(let count): String(format: localized("%d 個書源"), count)
         case .rules(let count): String(format: localized("%d 條替換規則"), count)
         case .rss(let sources, let states): String(format: localized("%d 個訂閱源，%d 筆狀態"), sources, states)
@@ -382,6 +394,7 @@ struct WebDAVRestoreVersionView: View {
 
     private func discardPreview() {
         prepared = nil
+        confirmedLegacyEPUBs = false
         confirming = false
         if operation == .preview { task?.cancel() }
     }
@@ -393,6 +406,7 @@ struct WebDAVRestoreVersionView: View {
                                                            local: manager.productionBackupData, matching: manifest)
             try Task.checkCancellation()
             guard preview.matches(manager, version: manifest.name, categories: chosen) else { throw WebDAVBackupError.previewExpired }
+            confirmedLegacyEPUBs = false
             prepared = preview
         }
     }
@@ -405,7 +419,8 @@ struct WebDAVRestoreVersionView: View {
         let selection = chosen
         run(.restore) {
             prepared = nil
-            let restored = try await manager.applyPreparedRestore(preview, version: manifest.name, categories: selection)
+            let restored = try await manager.applyPreparedRestore(preview, version: manifest.name, categories: selection,
+                                                                 confirmedLegacyEPUBs: confirmedLegacyEPUBs)
             result = String(format: localized("已還原 %d 個分類"), restored.count)
         }
     }

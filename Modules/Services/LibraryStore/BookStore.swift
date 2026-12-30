@@ -2743,7 +2743,8 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         let key = bookId.uuidString
         let stored = await positionStore.load(for: key)
         if let stored, moves[stored.spineIndex] != nil {
-            await positionStore.save(renumbering.position(for: stored), for: key)
+            guard await positionStore.replacePosition(stored, with: renumbering.position(for: stored), for: key)
+            else { return }
         }
         AppLogger.cache("⟐ TOC refresh moved chapters", context: [
             "bookId": key,
@@ -3107,14 +3108,24 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         return adopted.count
     }
 
-    /// Folder restore only adds a record; it never interprets absence in a
-    /// snapshot as deletion or overwrites a matching UUID on either shelf.
-    func insertFolderSyncBook(_ book: ReadingBook) async throws {
+    /// 只新增记录，或为已核验的缺书记录补文件；快照缺项不代表删除。
+    func insertFolderSyncBook(_ book: ReadingBook, replacingMissingAt revision: UInt64? = nil) async throws {
         guard recordsLoadedCompletely, !metadataWritesBlocked, !readingRecordsWritesBlocked else {
             throw MetadataFileUnwritable()
         }
-        guard !recordIDs.contains(book.id), book.isInBookshelf else { throw RestoreConflict() }
-        records.insert(book, at: 0)
+        guard book.isInBookshelf else { throw RestoreConflict() }
+        if let revision {
+            guard revision == mutationRevision, let index = records.firstIndex(where: { $0.id == book.id }),
+                  records[index].isInBookshelf else { throw RestoreConflict() }
+            // 补回文件只更新本机路径和文件证据，保留书架中的批注及其他元数据。
+            var updated = records[index]
+            updated.contentFilename = book.contentFilename
+            updated.epubAssetSHA256 = book.epubAssetSHA256
+            records[index] = updated
+        } else {
+            guard !recordIDs.contains(book.id) else { throw RestoreConflict() }
+            records.insert(book, at: 0)
+        }
         saveMetaImmediately()
         try await verifyFolderSyncBookPersisted(id: book.id, filename: book.contentFilename)
     }
@@ -3621,6 +3632,12 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         Self.persistQueue.async { files.shelfData = prepared.data }
         if prepared.repaired { saveMetaImmediately() }
         Task { @MainActor [weak self] in await self?.refreshFilledCovers() }
+        scheduleTXTHeaderRefresh()
+    }
+
+    private func scheduleTXTHeaderRefresh() {
+        // 临时书架可能只有备份记录，不能拿其文件名去读 App 的 Documents 或标记全局完成。
+        guard metadataFileURL == Self.booksMetaFileURL else { return }
         Task { @MainActor [weak self] in await self?.rereadTXTHeaders() }
     }
 
@@ -3695,7 +3712,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         if shelf.complete { importedMetadata.remove(notIn: shelf.ids) }
         if prepared.repaired || chapterStore.hasUnwrittenChanges { saveMetaImmediately() }
         Task { @MainActor [weak self] in await self?.refreshFilledCovers() }
-        Task { @MainActor [weak self] in await self?.rereadTXTHeaders() }
+        scheduleTXTHeaderRefresh()
     }
 
     /// TXT copies imported before `TXTMetadataProbe` read the header's credit line, 文案 and
@@ -3710,7 +3727,7 @@ class BookStore: @MainActor ObservableObject, BookProvider {
         let done = Set(UserDefaults.standard.stringArray(forKey: Self.txtHeadersReadKey) ?? [])
         let shelf = await MainActor.run { records }
         let candidates = shelf.filter {
-            $0.source == "local" && $0.resolvedPipelineKind == .txt
+            $0.source == "local" && $0.resolvedPipelineKind == .txt && !$0.contentFilename.isEmpty
                 && ($0.author == placeholder || !done.contains($0.id.uuidString))
         }.map { (book: $0, url: documentsURL(for: $0.contentFilename)) }
         guard !candidates.isEmpty else { return }

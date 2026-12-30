@@ -46,6 +46,8 @@ enum OnlineImageLoader {
         headers: [String: String] = [:],
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
         session: URLSession = .trusting,
+        scope: OnlineImageScope? = nil,
+        refill: OnlineImageDiskCache.Refill? = nil,
         decode: (@Sendable (Data, String) async -> Data?)? = nil
     ) async -> UIImage? {
         let cleaned = cleanImageSource(src)
@@ -54,9 +56,7 @@ enum OnlineImageLoader {
         // sanitizer had to move it off the tag). It wins over the source-wide map, exactly as
         // `AnalyzeUrl` merges url options over `source.getHeaderMap()` — and as the comic page
         // loader already does with the same option.
-        let effectiveHeaders = headers.merging(OnlineImageRequestOptions.decode(src).headers) {
-            _, perImage in perImage
-        }
+        let effectiveHeaders = OnlineImageScope.headers(headers, OnlineImageRequestOptions.decode(src).headers)
 
         let seq = nextSeq()
         let kind = cleaned.hasPrefix("data:")
@@ -66,7 +66,7 @@ enum OnlineImageLoader {
         AppLogger.render("⟐ imgLoad start", context: ["#": seq, "kind": kind])
         // ⟐ bubble: route the load-path signal through the bubble diag so a single "bubble"
         // Console filter shows whether 段評 imgs even reach this loader and as what kind.
-        CommentBubbleSVGRecognizer.diag("load:kind=\(kind)", context: ["srcPrefix": String(cleaned.prefix(64))])
+        CommentBubbleSVGRecognizer.diag("load:kind=\(kind)", context: [:])
 
         let image = await withTimeoutOrNil(seconds: timeout) {
             await loadResolved(
@@ -77,6 +77,8 @@ enum OnlineImageLoader {
                 headers: effectiveHeaders,
                 cachePolicy: cachePolicy,
                 session: session,
+                scope: scope,
+                refill: refill,
                 decode: decode
             )
         }
@@ -99,6 +101,8 @@ enum OnlineImageLoader {
         headers: [String: String] = [:],
         cachePolicy: URLRequest.CachePolicy,
         session: URLSession,
+        scope: OnlineImageScope?,
+        refill: OnlineImageDiskCache.Refill? = nil,
         decode: (@Sendable (Data, String) async -> Data?)? = nil
     ) async -> UIImage? {
         if cleaned.hasPrefix("data:") {
@@ -119,6 +123,8 @@ enum OnlineImageLoader {
                 headers: headers,
                 cachePolicy: cachePolicy,
                 session: session,
+                scope: scope,
+                refill: refill,
                 decode: decode
             )
         }
@@ -242,6 +248,8 @@ enum OnlineImageLoader {
         headers: [String: String] = [:],
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
         session: URLSession = .trusting,
+        scope: OnlineImageScope? = nil,
+        refill: OnlineImageDiskCache.Refill? = nil,
         decode: (@Sendable (Data, String) async -> Data?)? = nil
     ) async -> UIImage? {
         guard let url = URL(string: urlString) else { return nil }
@@ -260,35 +268,39 @@ enum OnlineImageLoader {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let started = Date()
-        AppLogger.render("⟐ imgLoad http start", context: [
-            "url": String(urlString.prefix(90)),
-            "srcHeaders": headers.count
-        ])
-        guard let (data, response) = try? await session.sourceData(for: request), !data.isEmpty else {
-            AppLogger.render("⟐ imgLoad http FAIL", context: [
-                "url": String(urlString.prefix(90)),
-                "ms": Int(Date().timeIntervalSince(started) * 1000)
+        AppLogger.render("⟐ imgLoad http start", context: ["srcHeaders": headers.count])
+        let data: Data
+        let response: URLResponse
+        do {
+            if let scope {
+                (data, response) = try await scope.data(for: request, session: session)
+            } else {
+                (data, response) = try await session.sourceData(for: request)
+            }
+        } catch {
+            AppLogger.render("⟐ imgLoad http FAIL", context: ["ms": Int(Date().timeIntervalSince(started) * 1000)])
+            return nil
+        }
+        guard !data.isEmpty else { return nil }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            AppLogger.render("⟐ imgLoad http status", context: [
+                "status": http.statusCode, "srcHeaders": headers.count, "bytes": data.count
             ])
             return nil
         }
-        // A hotlink/bot wall answers 403 with an HTML body, which decodes to no image and is
-        // otherwise indistinguishable from a broken URL. Name it, so "插图不显示" is one log away.
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            AppLogger.render("⟐ imgLoad http status", context: [
-                "url": String(urlString.prefix(90)),
-                "status": http.statusCode,
-                "srcHeaders": headers.count,
-                "bytes": data.count
-            ])
-        }
         let ms = Int(Date().timeIntervalSince(started) * 1000)
         if ms > 1000 {
-            AppLogger.render("⟐ imgLoad http slow", context: ["url": String(urlString.prefix(90)), "ms": ms, "bytes": data.count])
+            AppLogger.render("⟐ imgLoad http slow", context: ["ms": ms, "bytes": data.count])
         }
         // Per-source imageDecode (encrypted-image sources); falls back to the
         // raw bytes so a broken rule degrades instead of blanking the image.
         let effectiveData = await sourceDecodedBytes(data, src: urlString, with: decode)
-        if let image = decodedImage(from: effectiveData) { return image }
+        if let image = decodedImage(from: effectiveData) {
+            if let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url, !Task.isCancelled {
+                refill?.publish(data)
+            }
+            return image
+        }
         if let svg = String(data: effectiveData, encoding: .utf8), svg.contains("<svg") {
             // ⟐ bubble: REMOTE SVG bubbles never touch recognize() — they go straight to the
             // WebView rasterizer. If this fires for 光遇/企点, the native redraw can't help; the

@@ -58,7 +58,8 @@ struct OnlineBookSourceSwitch {
         let before = store.readingBook(id: bookId)
         let oldRefs = before?.onlineChapters ?? []
         let key = bookId.uuidString
-        let start: Anchor? = anchor ?? positionStore.loadSync(for: key).map {
+        let observed = positionStore.loadSync(for: key)
+        let start: Anchor? = anchor ?? observed.map {
             Anchor(chapterIndex: $0.spineIndex, position: $0)
         }
 
@@ -87,7 +88,7 @@ struct OnlineBookSourceSwitch {
         guard let mapped else { return nil }
         // Persisted before the caller reloads, so any restore path that re-reads the position
         // store already sees the mapped chapter.
-        await positionStore.save(mapped, for: key)
+        guard await positionStore.replacePosition(observed, with: mapped, for: key) else { return nil }
         store.readingPlaceWritten.send(bookId)
         return mapped
     }

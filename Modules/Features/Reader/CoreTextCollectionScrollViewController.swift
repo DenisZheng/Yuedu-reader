@@ -30,6 +30,7 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
     var onTap: (() -> Void)?
     /// The reader's finger started scrolling (never an app-driven scroll).
     var onUserScrollBegan: (() -> Void)?
+    var onScrollMotion: (() -> Void)?
     var onInternalLinkTap: ((String) -> Void)?
     /// The reader scrolled past the segment on screen into a chapter of another writing mode
     /// (`CoreTextScrollEngine.segmentBoundary`). The reader goes there the way 目錄 does.
@@ -1066,6 +1067,7 @@ final class CoreTextCollectionScrollViewController: UIViewController, @MainActor
         // overshoot the request; the remainder then goes negative and the next frames repay it
         // — dropping that debt ran 600 slow frames 68% fast.
         autoScrollRemainder -= after - before.y
+        if after != before.y { onScrollMotion?() }
         // Same tolerance as `crossSegmentIfAtEdge`'s notion of "at the edge".
         return after < scrollableAxisRange.upperBound - 0.5
     }
@@ -2375,6 +2377,9 @@ extension CoreTextCollectionScrollViewController: UICollectionViewDataSource, UI
         guard let previous = lastObservedAxisOffset else { return }
 
         let delta = offset - previous
+        if delta != 0, !isApplyingReadingPosition, scrollView.isDragging || scrollView.isDecelerating {
+            onScrollMotion?()
+        }
         // Sub-point adjustments are device-pixel quantisation, not movement.
         guard abs(delta) > 1 else { return }
         guard !isApplyingReadingPosition,

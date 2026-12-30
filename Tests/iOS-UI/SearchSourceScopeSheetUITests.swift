@@ -74,10 +74,13 @@ final class SearchSourceScopeSheetUITests: XCTestCase {
         let row = app.buttons["Alpha Scope"].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(app.buttons["Beta Scope"].exists, "the search narrows the list")
-        row.tap()
+        // 键盘展开时底部搜索栏可能遮住行的下半部，点按上半部的书源名称。
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.3)).tap()
+        XCTAssertTrue(row.isSelected, app.debugDescription)
 
         let done = app.buttons["完成"].firstMatch
         XCTAssertTrue(done.waitForExistence(timeout: 3), "✓ is on screen while searching\n\(app.debugDescription)")
+        XCTAssertTrue(done.isEnabled, app.debugDescription)
         XCTAssertTrue(done.isHittable, app.debugDescription)
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "scope-sheet-searching"

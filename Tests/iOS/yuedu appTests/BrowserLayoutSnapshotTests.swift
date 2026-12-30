@@ -21,6 +21,8 @@ struct BrowserLayoutSnapshotTests {
         return dir.appendingPathComponent(name)
     }
 
+    // WKWebView 在 300 pt 宽、苹方 14/17 pt 下的行框分别为 20/25 pt。
+    // 参考图按独立测量的行框和 CSS 绘制，旧图基于尚未逐项向上取整的字体度量。
     @Test func nestedBoxesGoldenSnapshot() async throws {
         let css = """
         body { margin: 0; }
@@ -37,7 +39,8 @@ struct BrowserLayoutSnapshotTests {
         #expect(pages.count == 1)
 
         // Geometry assertions alongside the snapshot.
-        let line = try #require(BrowserLayoutTestSupport.allTextFragments(pages).first)
+        let lines = BrowserLayoutTestSupport.allTextFragments(pages)
+        let line = try #require(lines.first)
         // 20 (.outer margin) + 2 (.outer border) + 12 (.outer padding)
         //  + 8 (.inner padding) = 42.
         // This asserted 22 while `.outer`'s 20px margin was being dropped —
@@ -45,10 +48,17 @@ struct BrowserLayoutSnapshotTests {
         // whatever the renderer currently produces: derive the value from the
         // box model first, as above.
         #expect(line.rect.minY == 42)
+        #expect(lines.map { $0.rect.minY } == [42, 62, 82])
 
         let list = DisplayListBuilder.build(for: pages[0], sourceText: doc.lastSourceText)
+        let boxes = list.items.compactMap { item -> CGRect? in
+            guard case let .fill(fill) = item else { return nil }
+            return fill.rect.rawValue
+        }
+        #expect(boxes.contains(CGRect(x: 16, y: 20, width: 268, height: 104)))
+        #expect(boxes.contains(CGRect(x: 130, y: 34, width: 140, height: 76)))
         let image = DisplayListRenderer.render(list, size: CGSize(width: 300, height: 200))
-        try verifySnapshot(image, name: "golden-nested-boxes.png")
+        try verifySnapshot(image, name: "golden-nested-boxes-webkit.png")
     }
 
     @Test func paragraphGoldenSnapshot() async throws {
@@ -57,9 +67,12 @@ struct BrowserLayoutSnapshotTests {
         """
         let (pages, doc) = try await BrowserLayoutTestSupport.layout(html, width: 300, height: 120)
         #expect(pages.count == 1)
+        let lines = BrowserLayoutTestSupport.allTextFragments(pages)
+        #expect(lines.map { $0.rect.minY } == [17, 42])
+        #expect(lines.map(\.baselineY) == [36, 61])
         let list = DisplayListBuilder.build(for: pages[0], sourceText: doc.lastSourceText)
         let image = DisplayListRenderer.render(list, size: CGSize(width: 300, height: 120))
-        try verifySnapshot(image, name: "golden-paragraph.png")
+        try verifySnapshot(image, name: "golden-paragraph-webkit.png")
     }
 
     // MARK: - Snapshot verification

@@ -274,6 +274,8 @@ struct ReadingBook: Identifiable, Codable {
     var source: String  // "local", "local_epub", or a URL string
     var contentFilename: String  // Local book: filename in Documents; online book: empty string
     var contentPipelineKind: BookPipelineKind
+    /// 普通本機 EPUB 的檔案身分；舊書架沒有此欄位。
+    var epubAssetSHA256: String?
     var currentPosition: Double  // 0.0 ~ 1.0
     var addedDate: Date
     var lastOpenedDate: Date?
@@ -447,6 +449,7 @@ struct ReadingBook: Identifiable, Codable {
         author = try c.decode(String.self, forKey: .author)
         source = try c.decode(String.self, forKey: .source)
         contentFilename = try c.decode(String.self, forKey: .contentFilename)
+        epubAssetSHA256 = try c.decodeIfPresent(String.self, forKey: .epubAssetSHA256)
         contentPipelineKind =
             (try? c.decode(BookPipelineKind.self, forKey: .contentPipelineKind))
             ?? Self.inferPipelineKind(
@@ -505,7 +508,7 @@ struct ReadingBook: Identifiable, Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, author, source, contentFilename, contentPipelineKind, currentPosition, addedDate
+        case id, title, author, source, contentFilename, contentPipelineKind, currentPosition, addedDate, epubAssetSHA256
         case isOnline, bookSourceId, bookInfoURL, tocURL, runtimeVariables, coverUrl, hasNewChapterUpdate, bookmarks
         case totalChapterNum, latestChapterTitle
         case coverImagePath, customCoverUrl, originalCoverImagePath

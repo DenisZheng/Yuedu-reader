@@ -26,7 +26,7 @@ import os
             case .rss: return .rss(sources: 0, states: 0)
             }
         }
-        func apply(_ staged: [(WebDAVBackupCategory, Data)]) async throws {
+        func apply(_ staged: [(WebDAVBackupCategory, Data)], confirmedLegacyEPUBs: Bool = false) async throws {
             lock.withLock { applied.append(staged.map(\.0)); for (k, v) in staged { data[k] = v } }
         }
         func availableBytes() throws -> Int64 { lock.withLock { space } }
@@ -334,6 +334,39 @@ import os
         let reloaded = RSSStore(storageDirectory: rssDirectory)
         #expect(reloaded.article(id: item.id) == before)
         #expect(reloaded.variables(for: source.id) == ["saved": "fixture"])
+    }
+
+    // 只保存测试服务端收到的文件和目录，下一进程从相同字节重新列举、校验和恢复。
+    private struct Snapshot: Codable {
+        let files: [String: Data]
+        let collections: Set<String>
+    }
+
+    func exportShelf(_ local: any WebDAVBackupLocalData, to url: URL) async throws {
+        try await withManager { manager in
+            let version = try await manager.backupVersion(categories: [.bookshelf], local: local)
+            try #require(version.files.map(\.category) == [.bookshelf])
+            let state = WebDAVMemory.state.withLock { Snapshot(files: $0.files, collections: $0.collections) }
+            try JSONEncoder().encode(state).write(to: url, options: .withoutOverwriting)
+        }
+    }
+
+    func importShelf(_ local: WebDAVProductionLocalData, from url: URL,
+                     confirmedLegacy: Bool = false, expectLegacy: Bool = false) async throws {
+        let preparedSnapshot = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
+        try await withManager { manager in
+            WebDAVMemory.state.withLock {
+                $0.files = preparedSnapshot.files
+                $0.collections = preparedSnapshot.collections
+            }
+            let versions = try await manager.listBackupVersions()
+            try #require(versions.count == 1)
+            let preview = try await manager.prepareRestore(versions[0].name, categories: [.bookshelf], local: local)
+            #expect(!preview.unverifiedEPUBs.isEmpty == expectLegacy)
+            let restored = try await manager.applyPreparedRestore(preview, version: versions[0].name, categories: [.bookshelf],
+                                                                  confirmedLegacyEPUBs: confirmedLegacy)
+            try #require(restored == [.bookshelf])
+        }
     }
 
     private func withManager(_ run: (WebDAVManager) async throws -> Void) async throws {

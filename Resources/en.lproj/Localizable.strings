@@ -4594,6 +4594,12 @@
 "還原中…" = "Restoring…";
 "還原分類" = "Categories to Restore";
 "還原所選分類" = "Restore Selected";
+"EPUB 版本不符，已停止還原或備份。" = "The EPUB editions differ. Backup or restore stopped.";
+"請先確認 EPUB 版本相同。" = "Confirm that the EPUB editions match.";
+"我已確認這些 EPUB 的版本相同" = "I confirm that these EPUB editions match";
+"備份缺少檔案校驗資料。版本不同可能讓書籤和批註指向錯誤段落。" = "The backup has no file checksums. Bookmarks and notes may point to the wrong passages in a different edition.";
+"確認版本相同，保留本機進度" = "Confirm Match and Keep Local Progress";
+"確認版本相同，使用快照進度" = "Confirm Match and Use Snapshot Progress";
 "還原失敗，原始資料副本已保留，請勿繼續同步" = "Restore failed. Original data copies are retained; stop syncing.";
 
 /* AI 多角色朗讀 & cloud voices */

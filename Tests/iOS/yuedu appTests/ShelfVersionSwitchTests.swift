@@ -126,6 +126,33 @@ struct ShelfVersionSwitchTests {
         }
     }
 
+    @Test("核对版本目录期间产生的新阅读位置不能被旧版本的映射盖掉", arguments: [false, true])
+    func laterTargetReadingWins(hadPosition: Bool) async throws {
+        try await withFixture { store, _, _ in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let positions = JSONFileReadingPositionStore(baseURL: dir)
+            let imported = ReadingBook(title: "版本测试", source: "local_epub", contentFilename: "fixture.epub")
+            store.saveReadingBook(imported)
+            let copy = store.addOnlineBook(name: "版本测试", author: "示例", sourceId: sourceA.id,
+                bookInfoURL: "https://version-switch-a.test/book", chapters: sourceList, isInBookshelf: false)
+            let key = copy.id.uuidString
+            if hadPosition { await positions.save(.chapterStart(0), for: key) }
+            let newer = CoreTextReadingPosition(spineIndex: 1, charOffset: 48)
+            let switcher = ShelfVersionSwitch(store: store, positionStore: positions) { book in
+                if book.id == copy.id {
+                    await positions.save(newer, for: key)
+                    return sourceList
+                }
+                return epubList
+            }
+            let target = try await switcher.commit(from: imported.id, to: copy.id, readingFrom: 5)
+            #expect(positions.loadSync(for: key) == newer)
+            #expect(target == nil)
+        }
+    }
+
     @Test("the shelf moves to the version, and the imported book is kept beside it")
     func switchMovesShelfAndKeepsImport() async throws {
         try await withFixture { store, positions, switcher in

@@ -146,8 +146,6 @@ struct BrowserChapterLayout {
     var estimatedStyleBytes: Int64 = 0
     var estimatedBoxBytes: Int64 = 0
     var estimatedFragmentBytes: Int64 = 0
-    /// Bytes of built DisplayLists for this chapter (released on eviction).
-    var displayListBytes: Int64 = 0
     /// DEBUG-only: layout generation for on-device diagnostics.
     var diagnosticGeneration: Int = -1
 
@@ -221,9 +219,6 @@ struct BrowserChapterLayout {
         MemoryTracker.release(.domStyleTree, bytes: estimatedStyleBytes)
         MemoryTracker.release(.layoutBoxTree, bytes: estimatedBoxBytes)
         MemoryTracker.release(.fragmentTree, bytes: estimatedFragmentBytes)
-        if displayListBytes > 0 {
-            MemoryTracker.release(.displayList, bytes: displayListBytes)
-        }
     }
 
     private static func countFragments(_ fragments: [Fragment]) -> Int {
@@ -396,6 +391,7 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     /// as its engine choice. No second DOM/CSS parse is needed to discover faces.
     private var chapterFontRequests: [Int: Set<BrowserFontRequest>] = [:]
     private var browserChapters: [Int: BrowserChapterLayout] = [:]
+    private var isTornDown = false
 
     /// Per-chapter lifecycle state — the SOURCE OF TRUTH for "is this chapter
     /// waiting, laying out, ready, or terminally diagnostic". Terminal states
@@ -423,7 +419,18 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
         return (spine, layout)
     }
 
-    /// Test seam: the layout for ONE named chapter, deterministically.
+    // 在真实首屏发布后、整章完成前注入错误，验证回退时的释放路径。
+    var testFinishError: Error?
+    var testBeforeBrowserFinish: (@MainActor (Int) async -> Void)?
+    var testCachedDisplayListBytes: Int64 {
+        displayListCache.values.reduce(0) { $0 + $1.estimatedBytes }
+    }
+
+    func testCachedDisplayListBytes(for spine: Int) -> Int64 {
+        displayListCache.filter { $0.key.spine == spine }.values.reduce(0) { $0 + $1.estimatedBytes }
+    }
+
+    /// 按章查询，避免测试依赖字典遍历顺序。
     func testLayout(for spine: Int) -> BrowserChapterLayout? {
         browserChapters[spine]
     }
@@ -491,9 +498,15 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     private struct PageArtifacts {
         let displayList: DisplayList
         let interactionRegions: LinkInteractionRegionSet
+        var estimatedBytes: Int64 { Int64(displayList.items.count) * 96 }
     }
-    private var displayListCache: [Int: PageArtifacts] = [:]
-    private var displayListCacheBytes: [Int: Int64] = [:]
+
+    // 前章完成排版后全局页码会移动，只有章节和章内页码能标识原来的页面。
+    private struct ChapterPage: Hashable {
+        let spine: Int
+        let local: Int
+    }
+    private var displayListCache: [ChapterPage: PageArtifacts] = [:]
 
     /// Engine mode for THIS engine, fixed at construction.
     ///
@@ -574,7 +587,7 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     /// render, so restoration never treats retired work as a terminal fallback.
     @discardableResult
     func preloadChapter(at spineIndex: Int) async -> ChapterLayoutOutcome {
-        guard !Task.isCancelled else { return .cancelled }
+        guard !isTornDown, !Task.isCancelled else { return .cancelled }
         if usesViewportScrolling, settings.writingMode == .horizontal {
             do {
                 if try await makeScrollChapter(at: spineIndex, settings: settings,
@@ -877,7 +890,6 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
                 )
                 return
             }
-            browserSessions[spineIndex] = owner
             var layout = BrowserChapterLayout(
                 spineIndex: spineIndex,
                 pages: [firstPage],
@@ -895,8 +907,11 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
                 themeBackgroundColor: themeBackgroundColor
             )
             layout.diagnosticGeneration = generation
+            // 新会话只能在旧会话清理后登记，否则会取消刚发布的首屏。
+            discardBrowserChapter(spineIndex)
             layout.recordLifecycleBytes(nodeCount: facts.nodeCount, boxCount: facts.boxCount)
             browserChapters[spineIndex] = layout
+            browserSessions[spineIndex] = owner
             chapterLayoutStates[spineIndex] = .ready
             engineStatus[spineIndex] = "browser"
             rebuildOffsets()
@@ -924,10 +939,13 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     /// Background completion of a chapter's remaining pages. On failure the
     /// WHOLE chapter falls back to the legacy delegate (no mixed chapter).
     private func finishBrowserChapter(_ spineIndex: Int, generation: Int) async {
-        guard let owner = browserSessions[spineIndex] else { return }
+        guard isCurrentWork(generation), let owner = browserSessions[spineIndex] else { return }
         let finishStart = SourcePerfTrace.now
         let pages: [PageFragments]
         do {
+            await testBeforeBrowserFinish?(spineIndex)
+            guard isCurrentWork(generation), browserSessions[spineIndex] === owner else { return }
+            if let testFinishError { throw testFinishError }
             pages = try await owner.finish()
             SourcePerfTrace.record("browser.finish", "spine=\(spineIndex)", since: finishStart, thresholdMs: 0)
         } catch is CancellationError {
@@ -935,15 +953,16 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
         } catch HTMLLayoutError.cancelled {
             return
         } catch {
-            guard layoutGeneration == generation else { return }
-            browserChapters.removeValue(forKey: spineIndex)?.releaseLifecycleBytes()
-            browserSessions.removeValue(forKey: spineIndex)
+            guard isCurrentWork(generation), browserSessions[spineIndex] === owner else { return }
+            discardBrowserChapter(spineIndex)
             await fallbackToLegacy(spineIndex, reason: .layoutFailure(String(describing: error).prefix(80).description))
+            guard isCurrentWork(generation) else { return }
             rebuildOffsets()
             onChapterReady?(spineIndex)
             return
         }
-        guard isCurrentWork(generation), var layout = browserChapters[spineIndex] else { return }
+        guard isCurrentWork(generation), browserSessions[spineIndex] === owner,
+              var layout = browserChapters[spineIndex] else { return }
         layout.pages = pages
         layout.refreshFragmentBytes()
         browserChapters[spineIndex] = layout
@@ -967,7 +986,8 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
             AppLogger.render("[BrowserLayout] extendLayout failed spine=\(spineIndex): \(error)")
             return
         }
-        guard layoutGeneration == owner.generation, var layout = browserChapters[spineIndex] else { return }
+        guard isCurrentWork(owner.generation), browserSessions[spineIndex] === owner,
+              var layout = browserChapters[spineIndex], pages.count > layout.pages.count else { return }
         layout.pages = pages
         layout.refreshFragmentBytes()
         browserChapters[spineIndex] = layout
@@ -1137,7 +1157,7 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     }
 
     func invalidateLayout(newSize: CGSize, ensuringSpine: Int?) async {
-        guard !Task.isCancelled else { return }
+        guard !isTornDown, !Task.isCancelled else { return }
         // Every caller relays the whole book out, and some reach here without a refresh
         // transaction (setFontSize, setPageMargins): name each in the Crashlytics log.
         CrashContext.breadcrumb("browser invalidateLayout size=\(newSize) ensuring=\(ensuringSpine.map(String.init) ?? "nil")")
@@ -1157,10 +1177,7 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
             spinesToReload.insert(ensuringSpine)
         }
         let loadedSpines = spinesToReload.sorted()
-        for layout in browserChapters.values { layout.releaseLifecycleBytes() }
-        browserChapters.removeAll()
-        browserSessions.removeAll()
-        evictAllDisplayLists()
+        discardAllBrowserChapters()
         for task in backgroundFinishTasks.values { task.cancel() }
         backgroundFinishTasks.removeAll()
         choices.removeAll()
@@ -1203,17 +1220,25 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
         // may finish after cancellation; their result must never install legacy
         // failure choices or clear the replacement generation's task/session.
         layoutGeneration += 1
+        if cause == .readerTeardown { isTornDown = true }
         discardScrollPreparation()
-        // A chapter still holding a session had pages left to lay out; cancelling ends that,
-        // so it must be laid out again.
-        let unfinishedSpines = Set(browserSessions.keys)
-        for session in browserSessions.values { session.cancel() }
-        browserSessions.removeAll()
         delegate.cancelPendingWork(cause: cause)
         for task in preloadTasks.values { task.cancel() }
         preloadTasks.removeAll()
         for task in backgroundFinishTasks.values { task.cancel() }
         backgroundFinishTasks.removeAll()
+        sessionEnsureCounts.removeAll()
+        if isTornDown {
+            discardAllBrowserChapters()
+            chapterLayoutStates.removeAll()
+            choices.removeAll()
+            forcedUnsupportedFeatures.removeAll()
+            return
+        }
+        let unfinishedSpines = Set(browserSessions.keys)
+        // 前章缩回占位页后，已完成章节的章内页码不变，全书页码会变。
+        let visible = localPosition(for: currentPage)
+        for spine in unfinishedSpines { discardBrowserChapter(spine) }
         // A finished chapter has nothing pending, so it keeps its terminal state. Dropping
         // it made the next preload lay the whole chapter out again — and every refresh
         // transaction cancels and then preloads the visible spine, so a large chapter was
@@ -1222,18 +1247,44 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
         chapterLayoutStates = chapterLayoutStates.filter { spine, state in
             state.isTerminal && !unfinishedSpines.contains(spine)
         }
-        sessionEnsureCounts.removeAll()
+        guard !unfinishedSpines.isEmpty else { return }
+        rebuildOffsets()
+        guard !unfinishedSpines.contains(visible.spineIndex),
+              let count = chapterPageCounts[visible.spineIndex], visible.localPage < count else { return }
+        let remapped = spinePageOffsets[visible.spineIndex] + visible.localPage
+        if remapped != currentPage {
+            currentPage = remapped
+            onNavigateToPage?(remapped)
+        }
+    }
+
+    private func discardBrowserChapter(_ spineIndex: Int) {
+        browserSessions.removeValue(forKey: spineIndex)?.cancel()
+        browserChapters.removeValue(forKey: spineIndex)?.releaseLifecycleBytes()
+        evictDisplayLists { $0.spine == spineIndex }
+    }
+
+    private func discardAllBrowserChapters() {
+        for session in browserSessions.values { session.cancel() }
+        browserSessions.removeAll()
+        for layout in browserChapters.values { layout.releaseLifecycleBytes() }
+        browserChapters.removeAll()
+        evictAllDisplayLists()
+    }
+
+    isolated deinit {
+        discardAllBrowserChapters()
     }
 
     func notifyChapterDataChanged(at spineIndex: Int) async {
         CrashContext.breadcrumb("browser notifyChapterDataChanged spine=\(spineIndex)")
+        guard !isTornDown else { return }
+        preloadTasks.removeValue(forKey: spineIndex)?.cancel()
         scrollPreparations.removeValue(forKey: spineIndex)?.cancel()
         scrollPreparationIDs.removeValue(forKey: spineIndex)
         scrollChapters.removeValue(forKey: spineIndex)
         scrollSizes.removeValue(forKey: spineIndex)
-        browserChapters.removeValue(forKey: spineIndex)?.releaseLifecycleBytes()
-        browserSessions.removeValue(forKey: spineIndex)
-        evictAllDisplayLists()
+        discardBrowserChapter(spineIndex)
         choices.removeValue(forKey: spineIndex)
         chapterFontRequests.removeValue(forKey: spineIndex)
         chapterLayoutStates.removeValue(forKey: spineIndex)
@@ -1479,11 +1530,7 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
         // ORIGINAL theme color (layout.themeTextColor stays unchanged, exactly
         // like the legacy engine's color-only relayout).
         //
-        // Which means the cached display lists are the OLD colours: they are
-        // keyed by global page alone, so without this the ±2 pages around the
-        // reader kept the previous theme's text — switching to night mode left
-        // black text on a dark page until the reader turned far enough for the
-        // window to roll over.
+        // 主题不在缓存键中，切换颜色时必须丢弃旧显示列表。
         evictAllDisplayLists()
         onChapterReady?(nil)
     }
@@ -1944,7 +1991,9 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
     // MARK: - DisplayList window cache
 
     private func cachedArtifacts(globalPage: Int, spine: Int, local: Int, layout: BrowserChapterLayout) -> PageArtifacts {
-        if let cached = displayListCache[globalPage] { return cached }
+        let key = ChapterPage(spine: spine, local: local)
+        evictDisplayLists(around: globalPage)
+        if let cached = displayListCache[key] { return cached }
         let list = layout.displayList(forPage: local, themeTextColor: themeTextColor, oldThemeColor: layout.themeTextColor)
         // Regions are derived from the display list this page will actually
         // draw, so a hit region can never disagree with what the reader sees.
@@ -1954,15 +2003,8 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
                 from: list, spineIndex: spine, anchors: layout.linkAnchors
             )
         )
-        displayListCache[globalPage] = artifacts
-        let bytes = Int64(list.items.count) * 96
-        displayListCacheBytes[globalPage] = bytes
-        if var stored = browserChapters[spine] {
-            stored.displayListBytes += bytes
-            browserChapters[spine] = stored
-        }
-        MemoryTracker.record(.displayList, bytes: bytes)
-        evictDisplayLists(around: globalPage)
+        displayListCache[key] = artifacts
+        MemoryTracker.record(.displayList, bytes: artifacts.estimatedBytes)
         return artifacts
     }
 
@@ -1988,19 +2030,22 @@ final class BrowserLayoutPageEngine: PageRenderingProvider, LinkNavigationProvid
 
     private func evictDisplayLists(around globalPage: Int) {
         let window = 2
-        for (page, bytes) in displayListCacheBytes where abs(page - globalPage) > window {
-            displayListCache.removeValue(forKey: page)
-            displayListCacheBytes.removeValue(forKey: page)
-            MemoryTracker.release(.displayList, bytes: bytes)
+        evictDisplayLists { key in
+            !spinePageOffsets.indices.contains(key.spine)
+                || abs(spinePageOffsets[key.spine] + key.local - globalPage) > window
+        }
+    }
+
+    private func evictDisplayLists(where shouldEvict: (ChapterPage) -> Bool) {
+        let keys = displayListCache.keys.filter(shouldEvict)
+        for key in keys {
+            guard let artifacts = displayListCache.removeValue(forKey: key) else { continue }
+            MemoryTracker.release(.displayList, bytes: artifacts.estimatedBytes)
         }
     }
 
     private func evictAllDisplayLists() {
-        for bytes in displayListCacheBytes.values {
-            MemoryTracker.release(.displayList, bytes: bytes)
-        }
-        displayListCache.removeAll()
-        displayListCacheBytes.removeAll()
+        evictDisplayLists { _ in true }
     }
 
     /// Fails a layout step that takes longer than `nanos`, and stops it.
@@ -2117,6 +2162,7 @@ extension BrowserLayoutPageEngine {
     /// keeps the existing Legacy route; supported chapters use continuous flow.
     func makeScrollChapter(at spine: Int, settings: ReaderRenderSettings,
                            contentSize: CGSize) async throws -> BrowserScrollChapter? {
+        guard !isTornDown else { throw CancellationError() }
         if self.settings != settings { updateRenderSettings(settings) }
         if let chapter = scrollChapters[spine], scrollSizes[spine] == contentSize { return chapter }
         // The preparation installs its own chapter, on the main actor, and its task

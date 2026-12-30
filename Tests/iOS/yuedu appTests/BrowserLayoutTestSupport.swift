@@ -5,6 +5,18 @@ import UIKit
 
 /// Shared helpers for the browser-layout test suites.
 enum BrowserLayoutTestSupport {
+    // 直接造盒的测试也要按新版文档管线的顺序完成段落测量。
+    static func buildBlock(for node: ComputedStyleNode, config: BrowserLayoutConfig,
+                           sourceText: inout SourceTextBuilder, anchors: inout [String: Int],
+                           imageLoader: (String) -> UIImage?) -> BlockBox {
+        var shrinkingPieces: [BlockBox] = []
+        let root = BoxTreeBuilder.buildBlock(for: node, config: config, sourceText: &sourceText,
+                                            anchors: &anchors, shrinkingPieces: &shrinkingPieces,
+                                            imageLoader: imageLoader)
+        _ = BoxTreeBuilder.supplementing(root, shrinkingPieces: shrinkingPieces,
+                                         sourceText: sourceText.text, config: config)
+        return root
+    }
 
     /// Runs the full pipeline and returns pages + the document (for sourceText/anchors/metrics).
     static func layout(

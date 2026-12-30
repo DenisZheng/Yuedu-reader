@@ -218,6 +218,8 @@ final class OnlineProviderAttributedStringBuilder: @preconcurrency AttributedStr
     /// chapter image — same map the cover and comic-page loaders already use. Empty for
     /// EPUB/local books, which have no source.
     private let imageHeaders: [String: String]
+    private let imageSource: BookSource?
+    private let imageScope: OnlineImageScope
     /// Where offline download put this book's illustrations. Checked before the network, so a
     /// downloaded 插图 chapter reads on a plane — and a re-opened one doesn't re-fetch its plates.
     private let imageCache: OnlineImageDiskCache?
@@ -232,6 +234,8 @@ final class OnlineProviderAttributedStringBuilder: @preconcurrency AttributedStr
         fontRegistrationService: any FontRegistrationServicing = CoreTextFontRegistrationService(),
         imageDecode: (@Sendable (Data, String) async -> Data?)? = nil,
         imageHeaders: [String: String] = [:],
+        imageSource: BookSource? = nil,
+        imageScope: OnlineImageScope = .init(),
         imageCacheDirectory: URL? = nil,
         imageSession: URLSession = .sourceSites
     ) {
@@ -244,6 +248,8 @@ final class OnlineProviderAttributedStringBuilder: @preconcurrency AttributedStr
         }
         self.imageDecode = imageDecode
         self.imageHeaders = imageHeaders
+        self.imageSource = imageSource
+        self.imageScope = imageSource.map(OnlineImageScope.init(source:)) ?? imageScope
         self.imageCache = imageCacheDirectory.map { OnlineImageDiskCache(directory: $0) }
         if chapterSourceHrefs.count == provider.totalChapters {
             self.chapterSourceHrefs = chapterSourceHrefs
@@ -422,13 +428,29 @@ final class OnlineProviderAttributedStringBuilder: @preconcurrency AttributedStr
         // Downloaded copy first: no request, no 8s timeout to wait out when there's no network.
         // Bytes are stored exactly as the server sent them, so a source's `imageDecode` still has
         // to run. A miss (or an SVG, which decodes to nil here) simply falls through to the fetch.
-        if let imageCache, let data = imageCache.data(for: cleaned) {
+        let remote = cleaned.hasPrefix("https://") || cleaned.hasPrefix("http://")
+        let headers: [String: String]
+        if remote, let imageSource {
+            guard imageScope.isCurrent else { return nil }
+            headers = BookCoverLoader.headers(sourceBaseURL: imageSource.bookSourceUrl,
+                                              sourceHeaders: await imageSource.resolvedHeaders())
+        } else {
+            headers = imageHeaders
+        }
+        guard !remote || imageScope.isCurrent else { return nil }
+        let inherited = remote ? imageScope.inheritedHeaders(headers, for: cleaned) : headers
+        let effective = OnlineImageScope.headers(inherited, OnlineImageRequestOptions.decode(src).headers)
+        let file = remote ? imageCache?.fileURL(for: cleaned, headers: effective, scope: imageScope) : nil
+        if let file, let data = imageCache?.read(file) {
             let decoded: Data? = if let imageDecode { await imageDecode(data, cleaned) } else { nil }
-            if let image = OnlineImageLoader.decodedImage(from: decoded ?? data) {
+            if let image = OnlineImageLoader.decodedImage(from: decoded ?? data), imageScope.isCurrent,
+               file == imageCache?.fileURL(for: cleaned, headers: effective, scope: imageScope) {
                 return image
             }
         }
 
+        guard !Task.isCancelled, !remote || imageScope.isCurrent else { return nil }
+        let refill = file.flatMap { imageCache?.refill(for: cleaned, target: $0, headers: effective, scope: imageScope) }
         if let onlineImage = await OnlineImageLoader.load(
             // NOT `cleaned`: the raw src is what carries this image's own request headers
             // (`OnlineImageRequestOptions`); the loader cleans it again on the way in.
@@ -436,15 +458,19 @@ final class OnlineProviderAttributedStringBuilder: @preconcurrency AttributedStr
             renderWidth: renderWidth,
             bodyPointSize: bodyPointSize,
             themeTextColor: themeTextColor,
-            headers: imageHeaders,
+            headers: inherited,
+            cachePolicy: imageCache == nil ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData,
             session: imageSession,
+            scope: remote ? imageScope : nil,
+            refill: refill,
             decode: imageDecode
         ) {
+            guard !remote || imageScope.isCurrent else { return nil }
             return onlineImage
         }
 
-        // EPUB-style book-local resource (only when a resource provider is present).
-        guard let resourceProvider else { return nil }
+        // 远程插图请求失败时不能绕过上面的来源检查再交给本地资源加载器。
+        guard !remote, let resourceProvider else { return nil }
         let resolved = EPUBStyleResolver.resolveImageHref(cleaned, chapterHref: chapterHref)
         let url = resourceProvider.resourceURL(for: resolved)
         guard let response = try? await resourceProvider.response(for: url) else { return nil }

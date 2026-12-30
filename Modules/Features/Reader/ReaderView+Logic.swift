@@ -524,8 +524,12 @@ extension ReaderView {
         ) else { return }
         if usesSessionLocalScrollProgress,
            let position = autoScrollHandle.positionForPersistence?() {
-            moveReaderSession(to: position, source: .scrollCommit)
+            if readerSessionCoordinator?.navigator.captureScrollPositionForLifecycleSave(position) == true {
+                epubRenderer.engine?.updateReadingPosition(position)
+                recordReadingStatsPosition(position, source: .scrollCommit)
+            }
         }
+        if let navigator = readerSessionCoordinator?.navigator, !navigator.canPublishPosition { return }
         let wasRestoring = isRestoringPosition
         AppLogger.render("saveProgress begin wasRestoring=\(wasRestoring)")
         isRestoringPosition = false
@@ -534,8 +538,7 @@ extension ReaderView {
         saveCalibreProgress()
         if let navigator = readerSessionCoordinator?.navigator {
             Task { [store, bookId] in
-                await navigator.flush()
-                store.readingPlaceWritten.send(bookId)
+                if await navigator.flush() { store.readingPlaceWritten.send(bookId) }
             }
         }
     }

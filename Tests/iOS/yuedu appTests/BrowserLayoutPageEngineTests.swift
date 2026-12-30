@@ -101,6 +101,7 @@ private extension Array {
 
 /// Engine contract: page mapping, position restore, anchors, links, atomic
 /// fallback, theme change — through the full PageRenderingProvider surface.
+@Suite(.serialized)
 @MainActor
 struct BrowserLayoutPageEngineTests {
 
@@ -150,6 +151,243 @@ struct BrowserLayoutPageEngineTests {
         )
     }
 
+    @Test func cachedLaterChapterDoesNotFollowReusedGlobalPage() async throws {
+        let chapters = [
+            plainChapter("START"),
+            plainChapter(String(repeating: "<a href='#mid'>MID</a> ", count: 650), index: 1),
+            plainChapter("<a href='#end'>END</a>", index: 2),
+        ]
+        let (engine, _, _) = await makeEngine(chapters: chapters)
+        _ = await engine.preloadChapter(at: 2)
+        let reused = engine.pageIndex(forSpine: 2, charOffset: 0)
+
+        func verify(_ page: Int, spine: Int, marker: String, href: String) throws {
+            let vc = try #require(engine.pageViewController(at: page) as? BrowserLayoutPageViewController)
+            let position = try #require(engine.readingPosition(forPage: page))
+            let drawn = vc.pageView.displayList.items.compactMap { item -> String? in
+                if case .text(let text) = item { return text.text }
+                return nil
+            }.joined()
+            let rect = try #require(vc.pageView.interactionRegions.regions.first?.pageLocalRect)
+            let link = try #require(engine.hitTest(CGPoint(x: rect.midX, y: rect.midY), onGlobalPage: page))
+            print("C1 page=\(page) expected=\(spine) position=\(position.spineIndex) marker=\(drawn.prefix(3)) linkSpine=\(link.spineIndex) href=\(link.href)")
+            #expect(position.spineIndex == spine)
+            #expect(vc.coreTextReadingPosition?.spineIndex == spine)
+            #expect(drawn.contains(marker))
+            #expect(link.spineIndex == spine)
+            #expect(link.href == href)
+        }
+
+        try verify(reused, spine: 2, marker: "END", href: "#end")
+        let cachedLaterPageBytes = engine.testCachedDisplayListBytes(for: 2)
+        #expect(cachedLaterPageBytes > 0)
+        // 前章从占位的一页扩为多页，旧全局页号现在指向前章的第二页。
+        _ = await engine.preloadChapter(at: 1)
+        let moved = engine.pageIndex(forSpine: 2, charOffset: 0)
+        try #require(moved > reused + 2)
+        try #require(engine.localPosition(for: reused).spineIndex == 1)
+        let displayBytesBeforeWindowMove = displayBytes()
+        try verify(reused, spine: 1, marker: "MID", href: "#mid")
+        #expect(engine.testCachedDisplayListBytes(for: 2) == 0, "真实翻页必须逐出移动后的后章缓存并释放计费")
+        let remainingDisplayBytes = engine.testCachedDisplayListBytes
+        #expect(remainingDisplayBytes > 0, "当前页列表仍应保留")
+        #expect(displayBytes() == displayBytesBeforeWindowMove - cachedLaterPageBytes + remainingDisplayBytes)
+        #expect(engine.testCachedDisplayListBytes(for: 1) > 0, "真实翻页应缓存新当前章节")
+        try verify(moved, spine: 2, marker: "END", href: "#end")
+        try verify(reused, spine: 1, marker: "MID", href: "#mid")
+    }
+
+    @Test func displayWindowEvictsBeyondTwoPagesAndRebuilds() async throws {
+        let body = String(repeating: "<a href='#go'>LINK</a> more text. ", count: 260)
+        let (engine, _, _) = await makeEngine(chapters: [plainChapter(body)])
+        defer { engine.cancelPendingWork(cause: .readerTeardown) }
+        try #require(engine.totalPages >= 4)
+        let baseline = displayBytes()
+        func visit(_ index: Int) throws -> Int64 {
+            let page = try #require(engine.pageViewController(at: index) as? BrowserLayoutPageViewController)
+            let region = try #require(page.pageView.interactionRegions.regions.first)
+            let rect = region.pageLocalRect
+            let hit = engine.hitTest(CGPoint(x: rect.midX, y: rect.midY), onGlobalPage: index)
+            #expect(hit?.href == "#go")
+            #expect(page.coreTextReadingPosition == engine.readingPosition(forPage: index))
+            return Int64(page.pageView.displayList.items.count) * 96
+        }
+        let first = try visit(0)
+        let second = try visit(1)
+        let third = try visit(2)
+        #expect(displayBytes() - baseline == first + second + third)
+        let fourth = try visit(3)
+        #expect(displayBytes() - baseline == second + third + fourth)
+        _ = try visit(1)
+        #expect(displayBytes() - baseline == second + third + fourth)
+        #expect(try visit(0) == first)
+        #expect(displayBytes() - baseline == first + second + third)
+        _ = try visit(0)
+        #expect(displayBytes() - baseline == first + second + third)
+        engine.cancelPendingWork(cause: .readerTeardown)
+        #expect(displayBytes() == baseline)
+    }
+
+    private func displayBytes() -> Int64 {
+        MemoryTracker.snapshot[.displayList, default: 0]
+    }
+
+    private func layoutBytes() -> [Int64] {
+        let retained = MemoryTracker.snapshot
+        return [retained[.domStyleTree, default: 0], retained[.layoutBoxTree, default: 0],
+                retained[.fragmentTree, default: 0]]
+    }
+
+    private func estimatedBytes(_ layout: BrowserChapterLayout) -> [Int64] {
+        [layout.estimatedStyleBytes, layout.estimatedBoxBytes, layout.estimatedFragmentBytes]
+    }
+
+    @Test func retryAfterPartialPublishReplacesTextLinkAndPosition() async throws {
+        let tail = String(repeating: " Enough text to require more pages.", count: 120)
+        let (engine, resource, _) = await makeEngine(chapters: [
+            plainChapter("KEEP"), plainChapter("<a href='#old'>OLD</a>" + tail, index: 1)
+        ])
+        defer { engine.cancelPendingWork(cause: .readerTeardown) }
+        let page = engine.pageIndex(forSpine: 1, charOffset: 0)
+        _ = engine.pageViewController(at: 0)
+        let finishedDisplayBytes = engine.testCachedDisplayListBytes(for: 0)
+        #expect(finishedDisplayBytes > 0, "缓存的已完成章节应计入 displayList")
+        var cancelled = false
+        // 首屏发布回调在 finish 之前同步执行，此时旧页已可点击，但整章未排完。
+        engine.onChapterReady = { [weak engine] spine in
+            guard let engine, spine == 1, !cancelled,
+                  let partial = engine.testLayout(for: 1),
+                  let old = engine.pageViewController(at: page) as? BrowserLayoutPageViewController,
+                  let region = old.pageView.interactionRegions.regions.first else { return }
+            cancelled = true
+            #expect(partial.pages.count == 1)
+            #expect(region.href == "#old")
+            #expect(old.pageView.displayList.items.contains {
+                if case .text(let item) = $0 { return item.text.contains("OLD") }
+                return false
+            })
+            _ = engine.pageViewController(at: 0)
+            let before = self.layoutBytes()
+            let cacheBeforeCancel = self.displayBytes()
+            let partialDisplayBytes = engine.testCachedDisplayListBytes(for: 1)
+            #expect(partialDisplayBytes == Int64(old.pageView.displayList.items.count) * 96)
+            engine.cancelPendingWork(cause: .refreshTransaction)
+            #expect(engine.testLayout(for: 1) == nil)
+            #expect(zip(before, self.layoutBytes()).map(-) == self.estimatedBytes(partial))
+            #expect(cacheBeforeCancel - self.displayBytes() == partialDisplayBytes)
+            #expect(engine.testCachedDisplayListBytes(for: 1) == 0)
+            #expect(engine.testCachedDisplayListBytes(for: 0) == finishedDisplayBytes)
+            let kept = self.displayBytes()
+            _ = engine.pageViewController(at: 0)
+            #expect(self.displayBytes() == kept)
+        }
+        let outcome = await engine.preloadChapter(at: 1)
+        engine.onChapterReady = nil
+        try #require(cancelled)
+        guard case .supersededByGeneration = outcome else {
+            Issue.record("取消后旧任务不应发布成功")
+            return
+        }
+
+        resource.chapters[1] = plainChapter("Prefix <a href='#new'>NEW</a>" + tail, index: 1)
+        _ = await engine.preloadChapter(at: 1)
+        let layout = try #require(engine.testLayout(for: 1))
+        let vc = try #require(engine.pageViewController(at: page) as? BrowserLayoutPageViewController)
+        let text = vc.pageView.displayList.items.compactMap { item -> String? in
+            if case .text(let run) = item { return run.text }
+            return nil
+        }.joined()
+        #expect(text.contains("NEW") && !text.contains("OLD"))
+        let rect = try #require(vc.pageView.interactionRegions.regions.first?.pageLocalRect)
+        let link = try #require(engine.hitTest(CGPoint(x: rect.midX, y: rect.midY), onGlobalPage: page))
+        let target = (layout.sourceText as NSString).range(of: "NEW")
+        try #require(target.location != NSNotFound && target.location > 0)
+        #expect(link.href == "#new")
+        #expect(link.spineIndex == 1)
+        #expect(target == NSRange(location: 7, length: 3))
+        #expect(link.sourceRange == target)
+        let initialRange = try #require(layout.pageSourceRanges.first)
+        let anchor = CoreTextReadingPosition(spineIndex: 1, charOffset: target.location)
+        #expect(initialRange.location == 0)
+        #expect(vc.coreTextReadingPosition == CoreTextReadingPosition(spineIndex: 1, charOffset: initialRange.location))
+        #expect(engine.pageIndex(for: anchor) == page)
+        #expect(vc.coreTextReadingPosition == engine.readingPosition(forPage: page))
+        let second = try #require(layout.pageSourceRanges.dropFirst().first)
+        try #require(second.location > 0)
+        let expected = CoreTextReadingPosition(spineIndex: 1, charOffset: second.location)
+        let next = try #require(engine.pageViewController(at: page + 1) as? BrowserLayoutPageViewController)
+        #expect(next.coreTextReadingPosition == expected)
+        #expect(engine.readingPosition(forPage: page + 1) == expected)
+        #expect(engine.pageIndex(for: expected) == page + 1)
+        print("C1 retry href=\(link.href) range=\(link.sourceRange) nextOffset=\(second.location)")
+    }
+
+    @Test("取消前章多页增量排版时保留后章读者的准确页和位置", .timeLimit(.minutes(1)))
+    func cancellingEarlierPartialChapterKeepsLaterReadingPosition() async throws {
+        let front = plainChapter(String(repeating: "FRONT chapter incremental pages. ", count: 900), index: 0)
+        let current = plainChapter(String(repeating: "CURRENT chapter stable offset. ", count: 280), index: 1)
+        let resource = MockBrowserLayoutResource(chapters: [front, current])
+        let builder = MockAttributedStringBuilder(texts: [front.html, current.html])
+        let store = CharOffsetStore(directoryURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("cancel-reflow-\(UUID().uuidString)"))
+        let delegate = CoreTextPageEngine(attributedBuilder: builder, renderSettings: makeSettings(), offsetStore: store)
+        let engine = BrowserLayoutPageEngine(resource: resource, delegate: delegate,
+                                             settings: makeSettings(), mode: .browserAuto)
+        let ready = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        defer {
+            resume.continuation.yield(())
+            engine.cancelPendingWork(cause: .readerTeardown)
+        }
+        engine.testBeforeBrowserFinish = { spine in
+            guard spine == 0 else { return }
+            ready.continuation.yield(())
+            var iterator = resume.stream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        let startup = Task {
+            defer { ready.continuation.finish() }
+            await engine.start(renderSize: CGSize(width: 300, height: 400), bookId: "cancel-reflow")
+        }
+        var readyIterator = ready.stream.makeAsyncIterator()
+        let published = await readyIterator.next() != nil
+        try #require(published)
+
+        let first = try #require(engine.testLayout(for: 0))
+        try #require((first.sourceText as NSString).length > 5_000)
+        await engine.extendLayout(spineIndex: 0, toSourceOffset: 5_000)
+        try #require(engine.testLayout(for: 0)?.pages.count ?? 0 > 2)
+
+        _ = await engine.preloadChapter(at: 1)
+        let later = try #require(engine.testLayout(for: 1))
+        let second = try #require(later.pageSourceRanges.dropFirst().first)
+        let oldGlobal = engine.pageIndex(forSpine: 1, charOffset: second.location)
+        let oldPosition = try #require(engine.readingPosition(forPage: oldGlobal))
+        try #require(oldPosition == CoreTextReadingPosition(spineIndex: 1, charOffset: second.location))
+        try #require(second.location > 0)
+        _ = engine.pageViewController(at: oldGlobal)
+        #expect(engine.currentPage == oldGlobal)
+
+        var correction: Int?
+        engine.onNavigateToPage = { correction = $0 }
+        engine.cancelPendingWork(cause: .refreshTransaction)
+        let remapped = try #require(engine.pageIndex(for: oldPosition))
+        try #require(remapped < oldGlobal)
+        #expect(correction == remapped)
+        #expect(engine.currentPage == remapped,
+                "取消前章后，当前全书页码要映射到后章原字符位置")
+        #expect(engine.localPosition(for: engine.currentPage).spineIndex == 1)
+        #expect(engine.readingPosition(forPage: engine.currentPage) == oldPosition)
+
+        resume.continuation.yield(())
+        await startup.value
+        engine.testBeforeBrowserFinish = nil
+        await engine.invalidateLayout(newSize: CGSize(width: 300, height: 400))
+        #expect(engine.readingPosition(forPage: engine.currentPage) == oldPosition,
+                "后续完整重排必须从原后章位置恢复")
+        #expect(engine.localPosition(for: engine.currentPage).spineIndex == 1)
+    }
+
     @Test func selectedEPUBFontOverridesAuthorFamilyAndResets() async throws {
         let chapter = MockBrowserLayoutResource.Chapter(title: "Fonts", href: "fonts.xhtml",
             html: "<html><body><p style=\"font-family:Georgia\">Regular <b>Bold</b> <i>Italic</i></p></body></html>", css: [])
@@ -164,9 +402,19 @@ struct BrowserLayoutPageEngineTests {
         #expect(try #require(items.first { $0.text.contains("Bold") }).font.fontDescriptor.symbolicTraits.contains(.traitBold))
         #expect(try #require(items.first { $0.text.contains("Italic") }).font.fontDescriptor.symbolicTraits.contains(.traitItalic))
         let source = engine.chapterText(forSpine: 0)
+        let cached = engine.testCachedDisplayListBytes(for: 0)
+        try #require(cached > 0)
+        let before = displayBytes()
+        let original = try #require(engine.testLayout(for: 0))
+        let layoutBefore = layoutBytes()
         engine.updateRenderSettings(makeSettings())
         await engine.invalidateLayout(newSize: CGSize(width: 300, height: 400))
+        #expect(engine.testCachedDisplayListBytes(for: 0) == 0, "重排必须清理旧页显示缓存")
+        #expect(before - displayBytes() == cached)
+        let replacement = try #require(engine.testLayout(for: 0))
+        #expect(zip(layoutBefore, layoutBytes()).map(-) == zip(estimatedBytes(original), estimatedBytes(replacement)).map(-))
         #expect(try textItems().allSatisfy { $0.font.familyName == "Georgia" })
+        #expect(engine.testCachedDisplayListBytes(for: 0) > 0, "重排后页面访问应从新布局重新计费")
         #expect(engine.chapterText(forSpine: 0) == source)
     }
 
@@ -561,10 +809,84 @@ struct BrowserLayoutPageEngineTests {
         #expect(vc is CoreTextPageViewController)
     }
 
+    @Test func failedBrowserFinishEvictsPartialChapterAndDisplayBilling() async throws {
+        let chapters = [plainChapter("Finished chapter."), plainChapter(String(repeating: "Partial page text. ", count: 120), index: 1)]
+        let (engine, _, _) = await makeEngine(chapters: chapters)
+        defer { engine.cancelPendingWork(cause: .readerTeardown) }
+        let page = engine.pageIndex(forSpine: 1, charOffset: 0)
+        var partialDisplayBytes: Int64 = 0
+        var displayBytesBeforeFailure: Int64 = 0
+        _ = engine.pageViewController(at: 0)
+        let keep = engine.testCachedDisplayListBytes(for: 0)
+        try #require(keep > 0)
+        let finishedBytes = layoutBytes()
+        engine.testFinishError = MockBrowserLayoutResource.MockError.failed
+        var publishedPartial = false
+        engine.onChapterReady = { [weak engine] spine in
+            guard let engine, spine == 1, !publishedPartial else { return }
+            publishedPartial = true
+            let vc = engine.pageViewController(at: page)
+            #expect(vc is BrowserLayoutPageViewController)
+            displayBytesBeforeFailure = self.displayBytes()
+            partialDisplayBytes = engine.testCachedDisplayListBytes(for: 1)
+            #expect(partialDisplayBytes > 0)
+        }
+        _ = await engine.preloadChapter(at: 1)
+        engine.onChapterReady = nil
+        engine.testFinishError = nil
+        try #require(publishedPartial)
+        guard case .legacyEngineFailure = engine.choice(for: 1) else {
+            Issue.record("整章排版失败后应切换到旧引擎")
+            return
+        }
+        #expect(engine.testLayout(for: 1) == nil)
+        #expect(engine.testCachedDisplayListBytes(for: 1) == 0)
+        #expect(displayBytesBeforeFailure - displayBytes() == partialDisplayBytes)
+        #expect(engine.testCachedDisplayListBytes(for: 0) == keep)
+        #expect(layoutBytes() == finishedBytes)
+        #expect(engine.pageViewController(at: page) is CoreTextPageViewController)
+    }
+
+    @Test func readerTeardownReleasesCompletedBrowserLayoutAndDisplayBilling() async throws {
+        let chapters = [plainChapter(String(repeating: "A completed cover page. ", count: 30)),
+                        plainChapter(String(repeating: "A completed second chapter. ", count: 30), index: 1)]
+        let (engine, _, _) = await makeEngine(chapters: chapters)
+        _ = await engine.preloadChapter(at: 1)
+        for page in 0..<engine.totalPages { _ = engine.pageViewController(at: page) }
+        let cachedBytes = engine.testCachedDisplayListBytes
+        let first = try #require(engine.testLayout(for: 0))
+        let second = try #require(engine.testLayout(for: 1))
+        let owned = zip(estimatedBytes(first), estimatedBytes(second)).map(+)
+        try #require(cachedBytes > 0 && owned.allSatisfy { $0 > 0 })
+        let before = layoutBytes()
+        let displayBytesBeforeTeardown = displayBytes()
+        engine.cancelPendingWork(cause: .readerTeardown)
+        #expect(engine.testCachedDisplayListBytes == 0)
+        #expect(displayBytesBeforeTeardown - MemoryTracker.snapshot[.displayList, default: 0] == cachedBytes)
+        #expect(engine.testLayout(for: 0) == nil && engine.testLayout(for: 1) == nil)
+        #expect(zip(before, layoutBytes()).map(-) == owned)
+        let after = layoutBytes()
+        let displayAfter = displayBytes()
+        engine.cancelPendingWork(cause: .readerTeardown)
+        #expect(layoutBytes() == after && displayBytes() == displayAfter)
+        print("C1 teardown layoutDelta=\(zip(before, after).map(-)) displayDelta=\(displayBytesBeforeTeardown - displayAfter)")
+        guard case .cancelled = await engine.preloadChapter(at: 1) else {
+            Issue.record("关闭后不能重新启动章节排版")
+            return
+        }
+    }
+
     @Test func themeChangeKeepsBrowserPages() async throws {
         let chapter = plainChapter("Theme text.")
         let (engine, _, _) = await makeEngine(chapters: [chapter])
+        defer { engine.cancelPendingWork(cause: .readerTeardown) }
+        _ = engine.pageViewController(at: 0)
+        let retainedDisplayBytes = MemoryTracker.snapshot[.displayList, default: 0]
+        let cachedChapterBytes = engine.testCachedDisplayListBytes(for: 0)
+        #expect(cachedChapterBytes > 0)
         engine.applyThemeChange(textColor: .systemBlue, backgroundColor: .systemGray6)
+        #expect(engine.testCachedDisplayListBytes(for: 0) == 0, "主题变更应通过引擎真实失效显示缓存")
+        #expect(retainedDisplayBytes - MemoryTracker.snapshot[.displayList, default: 0] == cachedChapterBytes)
         let vc = engine.pageViewController(at: 0)
         guard let pageVC = vc as? BrowserLayoutPageViewController else {
             Issue.record("expected browser page")
@@ -596,8 +918,12 @@ struct BrowserLayoutPageEngineTests {
         let (engine, _, _) = await makeEngine(chapters: [chapter])
         #expect(engine.testSessionEnsureTotals[0] == 1)
         let pages = engine.totalPages
+        _ = engine.pageViewController(at: 0)
+        let cachedPageBytes = engine.testCachedDisplayListBytes(for: 0)
+        try #require(cachedPageBytes > 0)
         for _ in 0..<5 {
             engine.cancelPendingWork(cause: .refreshTransaction)
+            #expect(engine.testCachedDisplayListBytes(for: 0) == cachedPageBytes, "正常完成章节及其显示缓存必须保留")
             let outcome = await engine.preloadChapter(at: 0)
             #expect(outcome.isReady)
         }
@@ -654,9 +980,7 @@ struct BrowserLayoutPageEngineTests {
         let store = CharOffsetStore(directoryURL: FileManager.default.temporaryDirectory.appendingPathComponent("bl-rg-\(UUID().uuidString)"))
         let settings = makeSettings()
         let delegate = CoreTextPageEngine(attributedBuilder: builder, renderSettings: settings, offsetStore: store)
-        // Forced mode is injected, never set on the global: two tests in this
-        // suite run in parallel, and flipping a shared `var` made the capability
-        // fallback test fail depending on interleaving.
+        // 此 suite 串行执行；每个实例仍显式注入模式，不依赖全局开关。
         let engine = BrowserLayoutPageEngine(
             resource: resource, delegate: delegate, settings: settings,
             mode: .browserForced, showDebugOverlay: true

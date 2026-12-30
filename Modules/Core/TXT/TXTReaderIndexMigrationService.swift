@@ -218,7 +218,12 @@ enum TXTReaderIndexMigrationService {
         _ = try TXTLocationMigration(file: preparation.mappedTextFile, oldIndexes: journal.indexes, newIndexes: journal.indexes)
         try await store.commitTXTBookmarks(bookId: journal.bookId, original: journal.originalBookmarks, migrated: journal.bookmarks)
         if let position = journal.position {
-            await positions.save(position, for: journal.bookId.uuidString)
+            if current != position {
+                guard let original = journal.originalPosition,
+                      await positions.replacePosition(original, with: position, for: journal.bookId.uuidString) else {
+                    throw TXTLocationMigration.Failure.invalidPosition
+                }
+            }
             await positions.flush(for: journal.bookId.uuidString)
             guard positions.loadSync(for: journal.bookId.uuidString) == position else {
                 throw TXTLocationMigration.Failure.invalidPosition

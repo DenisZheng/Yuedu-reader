@@ -124,6 +124,179 @@ struct ReadingPositionSyncTests {
         #expect(cloud.first { $0.id == bookId }?.value?.spineIndex == 41)
     }
 
+    @Test("损坏的位置文件不能当成未读并覆盖")
+    func damagedPositionSurvivesReaderSave() async throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let url = device.folder.appendingPathComponent("\(key).json")
+        let damaged = Data("{".utf8)
+        try damaged.write(to: url)
+        let failed = await device.store.save(.chapterStart(0), for: key, folderTXTProof: nil)
+        #expect(failed == .failed)
+        #expect(try Data(contentsOf: url) == damaged)
+    }
+
+    @Test("区分首次写入、过期、无效坐标和无法写入的目录")
+    func saveReceiptsReflectDiskAndGeneration() async throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let store = device.store
+        let lease = store.retainReaderLease(for: key)
+        let old = lease.advanceSaveGeneration()
+        let current = lease.advanceSaveGeneration()
+        let exact = CoreTextReadingPosition(spineIndex: 2, charOffset: 8, translationOffset: 4)
+        let saved = await store.save(exact, for: key, folderTXTProof: nil, readerLease: lease, expectedGeneration: current)
+        #expect(saved == .saved)
+        let late = await store.save(.chapterStart(1), for: key, folderTXTProof: nil, readerLease: lease, expectedGeneration: old)
+        #expect(late == .conflict)
+        let invalid = await store.save(.chapterStart(-1), for: key, folderTXTProof: nil)
+        #expect(invalid == .failed)
+        #expect(store.loadSync(for: key) == exact)
+        let missing = JSONFileReadingPositionStore(baseURL: device.folder.appendingPathComponent("missing"))
+        let failed = await missing.save(exact, for: key, folderTXTProof: nil)
+        #expect(failed == .failed)
+        #expect(missing.loadSync(for: key) == nil)
+    }
+
+    @Test("云端位置提交后，阅读器的旧防抖任务不能覆盖它")
+    func syncApplyRetiresAnOlderReaderSave() async throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let store = device.store
+        let local = CoreTextReadingPosition(spineIndex: 2, charOffset: 40)
+        let remote = CoreTextReadingPosition(spineIndex: 8, charOffset: 90)
+        _ = await store.save(local, for: key)
+        let lease = store.retainReaderLease(for: key)
+        let generation = lease.advanceSaveGeneration()
+
+        #expect(store.applySyncItems([
+            ReadingPositionSyncItem(bookId: key, position: remote, countsPictures: true)
+        ]) == 1)
+        let delayed = await store.save(local, for: key, folderTXTProof: nil,
+                                       readerLease: lease, expectedGeneration: generation)
+        #expect(delayed == .conflict)
+        #expect(store.loadSync(for: key) == remote)
+    }
+
+    @Test("迁移不得覆盖期间新写入的位置，也不能重复迁移已计入图片的位置")
+    func migrationMustReplaceTheObservedPosition() async throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let original = CoreTextReadingPosition.chapterStart(2)
+        let newer = CoreTextReadingPosition.chapterStart(4)
+        await device.store.save(newer, for: key)
+        #expect(!(await device.store.replacePosition(original, with: .chapterStart(3), for: key)))
+        #expect(!(await device.store.replacePosition(newer, with: .chapterStart(5), for: key,
+                                                     requiresUncountedPictures: true)))
+        #expect(device.store.loadSync(for: key) == newer)
+        #expect(await device.store.replacePosition(newer, with: .chapterStart(6), for: key))
+        #expect(device.store.loadSync(for: key) == .chapterStart(6))
+    }
+
+    @Test("首次保存前，另一进程写入的首条进度仍受保护")
+    func otherProcessCreatesFirstPosition() async throws {
+        let device = try Device()
+        let external = try Device()
+        let key = UUID().uuidString
+        let lease = device.store.retainReaderLease(for: key)
+        let generation = lease.advanceSaveGeneration()
+        let expected = CoreTextReadingPosition(spineIndex: 0, charOffset: 501)
+        await external.store.save(expected, for: key)
+        try FileManager.default.copyItem(at: external.folder.appendingPathComponent(key + ".json"),
+                                         to: device.folder.appendingPathComponent(key + ".json"))
+        let delayed = await device.store.save(.chapterStart(1), for: key, folderTXTProof: nil,
+                                              readerLease: lease, expectedGeneration: generation)
+        #expect(delayed == .conflict)
+        #expect(device.store.loadSync(for: key) == expected)
+    }
+
+    @Test("宿主进程占用同书写锁时，保存、同步和恢复都不能写入",
+          .enabled(if: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory
+            .appendingPathComponent("lock-check-9EF6E5B1-4542-48A9-85E3-0E53D9C5BDA7/armed").path)))
+    func hostHoldsBookLock() async throws {
+        let id = try #require(UUID(uuidString: "9EF6E5B1-4542-48A9-85E3-0E53D9C5BDA7"))
+        let root = URL.applicationSupportDirectory.appendingPathComponent("lock-check-" + id.uuidString)
+        let name = try String(contentsOf: root.appendingPathComponent("armed"), encoding: .utf8)
+        try #require(!name.isEmpty && name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" })
+        let folder = root.appendingPathComponent(name)
+        let store = JSONFileReadingPositionStore(baseURL: folder)
+        let item = ReadingPositionSyncItem(bookId: id.uuidString, position: .chapterStart(3))
+        let receipt = await store.save(.chapterStart(1), for: id.uuidString, folderTXTProof: nil)
+        #expect(receipt != .saved)
+        #expect(store.applySyncItems([item]) == 0)
+        #expect(store.restoreFolderSyncItem(item, bookID: id, replaceExisting: true) == .writeFailed)
+        #expect(store.loadSync(for: id.uuidString) == nil)
+        let other = UUID().uuidString
+        #expect(await store.save(.chapterStart(2), for: other, folderTXTProof: nil) == .saved)
+    }
+
+    @Test("打开后正文版本变化，旧窗口的进度不能冒充新版位置")
+    func lateSaveAfterTextRevisionChange() async throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let versions = ConvertedTextVersions.shared
+        defer { versions.set(nil, for: key) }
+        versions.set(1, for: key)
+        let store = device.store
+        await store.save(.init(spineIndex: 0, charOffset: 8), for: key)
+        let lease = store.retainReaderLease(for: key)
+        let generation = lease.advanceSaveGeneration()
+        let file = device.folder.appendingPathComponent(key + ".json")
+        let before = try Data(contentsOf: file)
+        versions.set(2, for: key)
+        let result = await store.save(.init(spineIndex: 0, charOffset: 19), for: key, folderTXTProof: nil,
+                                      readerLease: lease, expectedGeneration: generation)
+        #expect(result == .conflict)
+        #expect(try Data(contentsOf: file) == before)
+        #expect(store.loadSync(for: key) == nil)
+    }
+
+    @Test("独立写入者已经原子替换进度文件，旧保存不得覆盖它")
+    func lateSaveAfterExternalReplacement() async throws {
+        let device = try Device()
+        let external = try Device()
+        let key = UUID().uuidString
+        let store = device.store
+        let lease = store.retainReaderLease(for: key)
+        let first = lease.advanceSaveGeneration()
+        let old = CoreTextReadingPosition(spineIndex: 0, charOffset: 8)
+        let newer = CoreTextReadingPosition(spineIndex: 0, charOffset: 501)
+        let initial = await store.save(old, for: key, folderTXTProof: nil, readerLease: lease, expectedGeneration: first)
+        try #require(initial == .saved)
+        let generation = lease.advanceSaveGeneration()
+        await external.store.save(newer, for: key)
+        let replacement = try Data(contentsOf: external.folder.appendingPathComponent(key + ".json"))
+        let target = device.folder.appendingPathComponent(key + ".json")
+        try replacement.write(to: target, options: .atomic)
+        try #require(JSONFileReadingPositionStore(baseURL: device.folder).loadSync(for: key) == newer)
+        let delayed = await store.save(.init(spineIndex: 0, charOffset: 19), for: key, folderTXTProof: nil,
+                                       readerLease: lease, expectedGeneration: generation)
+        #expect(delayed == .conflict)
+        #expect(try Data(contentsOf: target) == replacement)
+        #expect(store.loadSync(for: key) == newer)
+    }
+
+    @Test("同步不能把损坏的位置文件当成缺失并替换")
+    func damagedPositionSurvivesSyncApply() throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let url = device.folder.appendingPathComponent("\(key).json")
+        let damaged = Data("{".utf8)
+        try damaged.write(to: url)
+        let remote = ReadingPositionSyncItem(bookId: key, position: .chapterStart(3), countsPictures: true)
+        #expect(device.store.applySyncItems([remote]) == 0)
+        #expect(try Data(contentsOf: url) == damaged)
+    }
+
+    @Test("同步位置拒绝无效坐标且不创建不可读记录")
+    func invalidSyncedPositionIsRejected() throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let invalid = ReadingPositionSyncItem(bookId: key, position: .chapterStart(-1), countsPictures: true)
+        #expect(device.store.applySyncItems([invalid]) == 0)
+        #expect(device.store.loadSync(for: key) == nil)
+    }
+
     @Test func onlyBookPositionFilesAreSynced() async throws {
         let device = try Device()
         let bookId = UUID().uuidString
@@ -146,6 +319,35 @@ struct ReadingPositionSyncTests {
         let other = ReadingPositionSyncItem(bookId: bookId, position: .chapterStart(8), countsPictures: true, textVersion: 1)
         #expect(device.store.applySyncItems([other]) == 0)
         #expect(device.store.syncItems().map(\.item) == [mine])
+    }
+
+    @Test("本机已打开新版正文，即使没有位置文件也不能接受旧正文的同步位置")
+    func firstIncomingPositionMustIndexCurrentText() throws {
+        let device = try Device()
+        let key = UUID().uuidString
+        let versions = ConvertedTextVersions.shared
+        versions.set(2, for: key)
+        defer { versions.set(nil, for: key) }
+        let item = ReadingPositionSyncItem(bookId: key, position: .chapterStart(3), textVersion: 1)
+        #expect(device.store.applySyncItems([item]) == 0)
+        #expect(device.store.syncItems().isEmpty)
+        let valid = ReadingPositionSyncItem(bookId: key, position: .chapterStart(1), textVersion: 2)
+        #expect(device.store.applySyncItems([valid]) == 1)
+        #expect(device.store.loadSync(for: key) == valid.position)
+    }
+
+    @Test("已取消的后台保存不能覆盖最近位置")
+    func cancelledSaveDoesNotReplacePosition() async throws {
+        let device = try Device()
+        let store = device.store
+        let key = UUID().uuidString
+        await store.save(.chapterStart(4), for: key)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await store.save(.chapterStart(1), for: key, folderTXTProof: nil)
+        }
+        #expect(await task.value != .saved)
+        #expect(store.loadSync(for: key) == .chapterStart(4))
     }
 
     @Test("首次同步的进度保护不把另一正文版本的位置覆盖到当前版本")

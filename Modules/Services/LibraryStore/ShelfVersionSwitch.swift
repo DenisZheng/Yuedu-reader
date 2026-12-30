@@ -94,6 +94,7 @@ struct ShelfVersionSwitch {
         guard let current = store.readingBook(id: currentID) else { throw CopyMissing(id: currentID) }
         guard let target = store.readingBook(id: targetID) else { throw CopyMissing(id: targetID) }
         let place = carriesPlace ? spine ?? positionStore.loadSync(for: currentID.uuidString)?.spineIndex : nil
+        let previousTarget = place == nil ? nil : positionStore.loadSync(for: targetID.uuidString)
         let oldList = try await chapters(current) ?? []
         let newList = try await chapters(target) ?? []
         try Task.checkCancellation()
@@ -138,9 +139,9 @@ struct ShelfVersionSwitch {
 
         let opening = place.flatMap { VersionPlaceMapping.target(forSpine: $0, from: oldList, to: newList) }
         if let opening {
-            // Saved before the target's reader opens, so its restore already reads it.
-            await positionStore.save(CoreTextReadingPosition(spineIndex: opening.spineIndex, charOffset: 0),
-                                     for: targetID.uuidString)
+            // 目录加载期间若另一个窗口已在目标版本阅读，打开时恢复它的新位置。
+            guard await positionStore.replacePosition(previousTarget, with: .chapterStart(opening.spineIndex),
+                                                      for: targetID.uuidString) else { return nil }
         }
         AppLogger.info("⟐ shelf: switched to another version of the work", context: [
             "title": current.title,

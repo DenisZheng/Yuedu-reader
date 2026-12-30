@@ -302,17 +302,6 @@ extension ReaderView {
                 await SourceImageDecoder.decode(data, src: src, ruleJs: ruleJs, source: source)
             }
         }
-        // In-chapter illustrations belong to the source's own CDN, which gates on the source's
-        // headers exactly like its cover art does — same header map the cover and comic-page
-        // loaders build, so an online book has one answer for "how do I fetch this source's
-        // images". Without it 幻梦轻小说's 插图 chapters came back 403 and rendered blank.
-        let imageHeaders = bookSource.map { source in
-            BookCoverLoader.headers(
-                sourceBaseURL: source.bookSourceUrl,
-                sourceHeaders: source.parsedHeaders
-            )
-        } ?? [:]
-
         attachTranslationSource()
         epubRenderer.loadWithProvider(
             contentProvider: bundle.provider,
@@ -321,7 +310,9 @@ extension ReaderView {
             renderSize: currentReaderRenderSize,
             settings: settings,
             imageDecode: imageDecode,
-            imageHeaders: imageHeaders,
+            imageHeaders: BookCoverLoader.headers(sourceBaseURL: bookSource?.bookSourceUrl, sourceHeaders: [:]),
+            imageSource: bookSource,
+            imageScope: OnlineImageScope(sourceID: book.bookSourceId),
             // Illustrations offline download already fetched. Keyed by book id, not by the
             // provider's bookIdentifier, because that is what the downloader writes under.
             imageCacheDirectory: OfflineStorageRoots.live.textImagesDirectory(bookId: book.id)

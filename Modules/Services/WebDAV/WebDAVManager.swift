@@ -207,8 +207,12 @@ final class WebDAVManager: @MainActor ObservableObject {
     /// Only explicit shelf records and durable metadata leave this device. The
     /// reading-only registry and automatic cache pointers are never backup data.
     nonisolated static func bookshelfBackupData(from data: Data) throws -> Data {
+        try JSONEncoder().encode(bookshelfBackupRecords(from: data))
+    }
+
+    nonisolated static func bookshelfBackupRecords(from data: Data) throws -> [ReadingBook] {
         let books = try JSONDecoder().decode([ReadingBook].self, from: data)
-        return try JSONEncoder().encode(books.filter(\.isInBookshelf).map { $0.strippedForSync() })
+        return books.filter(\.isInBookshelf).map { $0.strippedForSync() }
     }
 
     // MARK: - Private HTTP Methods

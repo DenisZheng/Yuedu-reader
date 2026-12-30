@@ -47,9 +47,11 @@ struct WebDAVBackupManifest: Codable, Equatable, Sendable {
 
 enum WebDAVBackupError: LocalizedError, Equatable {
     case nothingSelected, nothingToBackUp, invalidName, unsupportedFormat, corrupt(WebDAVBackupCategory?), tooLarge, insufficientSpace, rollbackFailed
-    case previewTooLarge, previewExpired
+    case previewTooLarge, previewExpired, epubMismatch, epubUnconfirmed
     var errorDescription: String? {
         switch self {
+        case .epubMismatch: localized("EPUB 版本不符，已停止還原或備份。")
+        case .epubUnconfirmed: localized("請先確認 EPUB 版本相同。")
         case .nothingSelected: localized("請至少選擇一個備份分類")
         case .nothingToBackUp: localized("所選分類在本機沒有資料")
         case .invalidName: localized("備份名稱無效")
@@ -160,7 +162,12 @@ enum WebDAVBackupLayout {
 }
 
 enum WebDAVRestoreContents: Equatable, Sendable {
-    case books(Int), bookSources(Int), rules(Int), rss(sources: Int, states: Int)
+    struct UnverifiedEPUB: Identifiable, Equatable, Sendable {
+        let id: UUID
+        let title: String
+    }
+
+    case books(Int), booksWithUnverifiedEPUBs(Int, [UnverifiedEPUB]), bookSources(Int), rules(Int), rss(sources: Int, states: Int)
 }
 
 /// 只在内存中保存一次预览的数据；只有创建它的连接可以在确认后取出这些字节。
@@ -171,6 +178,10 @@ enum WebDAVRestoreContents: Equatable, Sendable {
     }
 
     let contents: [WebDAVBackupCategory: WebDAVRestoreContents]
+    var unverifiedEPUBs: [WebDAVRestoreContents.UnverifiedEPUB] {
+        if case .booksWithUnverifiedEPUBs(_, let books) = contents[.bookshelf] { return books }
+        return []
+    }
     fileprivate let version: String
     fileprivate let categories: Set<WebDAVBackupCategory>
     fileprivate let connection: UInt64
@@ -207,13 +218,14 @@ protocol WebDAVBackupLocalData: Sendable {
     /// 只校验并返回快照数量，不修改本机。
     @discardableResult func validate(_ category: WebDAVBackupCategory, _ data: Data) async throws -> WebDAVRestoreContents
     /// 全部写入；任何一步失败都要回滚已写入的分类再抛出。
-    func apply(_ staged: [(WebDAVBackupCategory, Data)]) async throws
+    func apply(_ staged: [(WebDAVBackupCategory, Data)], confirmedLegacyEPUBs: Bool) async throws
     func availableBytes() throws -> Int64
 }
 
 struct WebDAVProductionLocalData: WebDAVBackupLocalData {
     let rss: RSSStore
     let bookStore: BookStore?
+    var documentsDirectory: URL = StorageLocations.documents
     /// 测试用：把文件分类指向隔离目录，并跳过对全局 store 的重载。生产为空。
     var fileOverrides: [WebDAVBackupCategory: URL] = [:]
     var recoveryDirectory: URL = WebDAVRestoreJournal.defaultDirectory
@@ -249,7 +261,7 @@ struct WebDAVProductionLocalData: WebDAVBackupLocalData {
         case .bookshelf:
             await BookStore.queuedWritesLanded()
             guard let url = file(category), FileManager.default.fileExists(atPath: url.path) else { return nil }
-            return try WebDAVManager.bookshelfBackupData(from: Data(contentsOf: url))
+            return try await exportShelf(url)
         case .bookSources, .replaceRules:
             guard let url = file(category), FileManager.default.fileExists(atPath: url.path) else { return nil }
             return try Data(contentsOf: url)
@@ -273,7 +285,18 @@ struct WebDAVProductionLocalData: WebDAVBackupLocalData {
             case .bookshelf:
                 let books = try decoder.decode([ReadingBook].self, from: data)
                 guard Set(books.map(\.id)).count == books.count else { throw WebDAVBackupError.corrupt(category) }
-                contents = .books(books.count)
+                var unverified = [WebDAVRestoreContents.UnverifiedEPUB]()
+                for book in books {
+                    if let digest = book.epubAssetSHA256 {
+                        guard FolderSyncLibraryAdapter.isLocalEPUB(book), digest.utf8.count == 64,
+                              digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                            throw WebDAVBackupError.corrupt(category)
+                        }
+                    } else if FolderSyncLibraryAdapter.isLocalEPUB(book) {
+                        unverified.append(.init(id: book.id, title: book.title))
+                    }
+                }
+                contents = unverified.isEmpty ? .books(books.count) : .booksWithUnverifiedEPUBs(books.count, unverified)
             case .replaceRules: contents = .rules(try decoder.decode([ReplaceRule].self, from: data).count)
             case .rss:
                 let snapshot = try await RSSBackupCodec.decode(data)
@@ -295,25 +318,112 @@ struct WebDAVProductionLocalData: WebDAVBackupLocalData {
         let restoresRSS: Bool
     }
 
-    func apply(_ staged: [(WebDAVBackupCategory, Data)]) async throws {
+    @concurrent
+    private func exportShelf(_ file: URL) async throws -> Data {
+        let started = SourcePerfTrace.now
+        let onMain = { Thread.isMainThread }()
+        var books = try WebDAVManager.bookshelfBackupRecords(from: Data(contentsOf: file))
+        defer {
+            SourcePerfTrace.record("webdav.backup.shelf", "main=\(onMain) books=\(books.count)",
+                                   since: started, mainThreadStallBreadcrumb: false)
+        }
+        for index in books.indices where FolderSyncLibraryAdapter.isLocalEPUB(books[index]) {
+            try Task.checkCancellation()
+            let url = documentsDirectory.appendingPathComponent(books[index].contentFilename)
+            if let digest = try await FolderSyncLibraryAdapter.epubDigestIfPresent(url) {
+                if let known = books[index].epubAssetSHA256, known != digest { throw WebDAVBackupError.epubMismatch }
+                books[index].epubAssetSHA256 = digest
+            }
+        }
+        return try JSONEncoder().encode(books)
+    }
+
+    private struct ShelfBindings: Sendable {
+        let revision: UInt64?
+        var files: [(url: URL, digest: String?)] = []
+    }
+
+    // 在开启恢复日志前确定本机路径。日志、磁盘和 BookStore 必须使用同一份已核对的书架。
+    @concurrent
+    private func bindShelf(_ data: Data, confirmedLegacyEPUBs: Bool) async throws -> (Data, ShelfBindings) {
+        let started = SourcePerfTrace.now
+        let onMain = { Thread.isMainThread }()
+        defer {
+            SourcePerfTrace.record("webdav.restore.bindShelf", "main=\(onMain) bytes=\(data.count)",
+                                   since: started, mainThreadStallBreadcrumb: false)
+        }
+        var books = try JSONDecoder().decode([ReadingBook].self, from: data)
+        let (revision, records) = await MainActor.run { (bookStore?.mutationRevision, bookStore?.readingBooks ?? []) }
+        var bindings = ShelfBindings(revision: revision)
+        var local = [UUID: ReadingBook]()
+        var owners = [String: Set<UUID>]()
+        for book in records {
+            local[book.id] = book
+            if !book.contentFilename.isEmpty { owners[book.contentFilename.lowercased(), default: []].insert(book.id) }
+        }
+        var changed = false
+        for i in books.indices where FolderSyncLibraryAdapter.isLocalEPUB(books[i]) {
+            try Task.checkCancellation()
+            let remote = books[i]
+            if remote.epubAssetSHA256 == nil && !confirmedLegacyEPUBs { throw WebDAVBackupError.epubUnconfirmed }
+            let existing = local[remote.id]
+            if let existing, !FolderSyncLibraryAdapter.isLocalEPUB(existing) { throw WebDAVBackupError.epubMismatch }
+            let filename = existing?.contentFilename ?? remote.contentFilename
+            let key = filename.lowercased()
+            owners[key, default: []].insert(remote.id)
+            guard owners[key]?.count == 1 else { throw WebDAVBackupError.epubMismatch }
+            let url = documentsDirectory.appendingPathComponent(filename)
+            let actual = try await FolderSyncLibraryAdapter.epubDigestIfPresent(url)
+            let identities = Set([remote.epubAssetSHA256, existing?.epubAssetSHA256, actual].compactMap { $0 })
+            guard identities.count <= 1 else { throw WebDAVBackupError.epubMismatch }
+            bindings.files.append((url, actual))
+            if filename != remote.contentFilename || remote.epubAssetSHA256 != identities.first {
+                books[i].contentFilename = filename
+                books[i].epubAssetSHA256 = identities.first
+                changed = true
+            }
+        }
+        guard await bookStore?.mutationRevision == revision else { throw WebDAVBackupError.previewExpired }
+        return (changed ? try JSONEncoder().encode(books) : data, bindings)
+    }
+
+    func apply(_ input: [(WebDAVBackupCategory, Data)], confirmedLegacyEPUBs: Bool = false) async throws {
+        var resolved = input
+        var checked: ShelfBindings?
+        if let index = input.firstIndex(where: { $0.0 == .bookshelf }) {
+            try await validate(.bookshelf, input[index].1)
+            let (data, bindings) = try await bindShelf(input[index].1, confirmedLegacyEPUBs: confirmedLegacyEPUBs)
+            resolved[index].1 = data
+            checked = bindings
+        }
+        let staged = resolved
+        let bindings = checked
         if staged.contains(where: { $0.0 == .rss }) {
             try await rss.withRestoreTransaction { previous, transaction in
                 let pending = try await apply(staged, previousRSS: previous, transaction: transaction)
-                try await finish(pending, staged: staged, previousRSS: previous)
+                try await finish(pending, staged: staged, previousRSS: previous, bindings: bindings)
             }
         } else {
             let pending = try await apply(staged, previousRSS: nil, transaction: nil)
-            try await finish(pending, staged: staged, previousRSS: nil)
+            try await finish(pending, staged: staged, previousRSS: nil, bindings: bindings)
         }
     }
 
     private func finish(_ pending: PendingRestore, staged: [(WebDAVBackupCategory, Data)],
-                        previousRSS: RSSStore.RestoreState?) async throws {
+                        previousRSS: RSSStore.RestoreState?, bindings: ShelfBindings?) async throws {
         do {
             #if DEBUG
             try await beforeStoreReload?()
             #endif
-            try await reload(staged)
+            if let bindings {
+                for file in bindings.files {
+                    guard try await FolderSyncLibraryAdapter.epubDigestIfPresent(file.url) == file.digest else {
+                        throw WebDAVBackupError.epubMismatch
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            try await reload(staged, expectedRevision: bindings?.revision)
             try await pending.journal.commit(pending.token)
         } catch {
             let originalError = error
@@ -412,7 +522,7 @@ struct WebDAVProductionLocalData: WebDAVBackupLocalData {
         }
     }
 
-    private func reload(_ staged: [(WebDAVBackupCategory, Data)]) async throws {
+    private func reload(_ staged: [(WebDAVBackupCategory, Data)], expectedRevision: UInt64?) async throws {
         let sourceData = fileOverrides.isEmpty ? staged.first { $0.0 == .bookSources }?.1 : nil
         let ruleData = fileOverrides.isEmpty ? staged.first { $0.0 == .replaceRules }?.1 : nil
         let shelfData = staged.first { $0.0 == .bookshelf }?.1
@@ -445,7 +555,10 @@ struct WebDAVProductionLocalData: WebDAVBackupLocalData {
                sourceStore.mutationRevision != expectedSourceRevision { throw RSSImportService.Issue.stalePlan }
             if let ruleStore, let expectedRuleRevision,
                ruleStore.revision != expectedRuleRevision { throw RSSImportService.Issue.stalePlan }
-            if let bookStore, let preparedShelf { try bookStore.applyRestoredShelf(preparedShelf) }
+            if let bookStore, let preparedShelf {
+                guard bookStore.mutationRevision == expectedRevision else { throw WebDAVBackupError.previewExpired }
+                try bookStore.applyRestoredShelf(preparedShelf)
+            }
             if let sourceStore, let preparedSources, let expectedSourceRevision,
                !sourceStore.applyRestoredSources(preparedSources, expectedMutationRevision: expectedSourceRevision) {
                 throw RSSImportService.Issue.stalePlan
@@ -583,7 +696,8 @@ extension WebDAVManager {
 
     @discardableResult
     @concurrent nonisolated func applyPreparedRestore(_ prepared: WebDAVPreparedRestore, version: String,
-                                                      categories: Set<WebDAVBackupCategory>) async throws -> [WebDAVBackupCategory] {
+                                                      categories: Set<WebDAVBackupCategory>,
+                                                      confirmedLegacyEPUBs: Bool = false) async throws -> [WebDAVBackupCategory] {
         let payload = try await prepared.take(self, version: version, categories: categories)
         let staged = payload.staged
         let needed = Int64(staged.reduce(0) { $0 + $1.1.count }) * 2 + 16 * 1_024 * 1_024
@@ -591,7 +705,7 @@ extension WebDAVManager {
         // 走唯一的本机恢复事务；确认后不再向远端请求或切换至其他快照。
         try await checkRestoreConnection(prepared.connection)
         try Task.checkCancellation()
-        try await payload.local.apply(staged)
+        try await payload.local.apply(staged, confirmedLegacyEPUBs: confirmedLegacyEPUBs)
         await MainActor.run { self.lastSyncDate = Date() }
         return staged.map(\.0)
     }

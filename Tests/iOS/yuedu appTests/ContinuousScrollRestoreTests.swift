@@ -1,4 +1,5 @@
 import CoreText
+import YueduCoreText
 import Testing
 import UIKit
 @testable import yuedu_app
@@ -49,6 +50,75 @@ struct ContinuousScrollRestoreTests {
         let collection = try #require(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
         collection.layoutIfNeeded()
         return (window, controller, collection)
+    }
+
+    @Test("生命周期视口采样不能抢回另一窗口或同步已撤销的写入权", arguments: [false, true])
+    func lifecycleSnapshotCannotReclaimRetiredWriter(sync: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = JSONFileReadingPositionStore(baseURL: folder)
+        let key = UUID().uuidString
+        let initial = CoreTextReadingPosition(spineIndex: 0, charOffset: 133)
+        let engine = engine(.txt)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        await engine.start(initialChapter: 0, contentWidth: scene.coordinateSpace.bounds.width - 24,
+                           loadAdjacentChapters: false)
+        let (window, controller, collection) = try mount(engine, position: initial)
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let stale = try #require(controller.positionForPersistence())
+        try #require(stale != initial)
+        await store.save(initial, for: key)
+        let coordinator = ReaderSessionCoordinator(navigator: ReaderNavigator(
+            initialState: ReaderPresentationState(location: ReaderLocation(initial, source: .restored),
+                direction: .ltr, spreadMode: .singlePage, viewportSize: CGSize(width: 390, height: 760),
+                appearance: ReaderAppearance(theme: .sepia, fontSize: 18, lineHeightMultiple: 1.4,
+                    lineSpacing: 2, paragraphSpacing: 6, letterSpacing: 0, marginH: 24, marginV: 28,
+                    footerHeight: 20, writingMode: .horizontal), pagingStyle: .slide),
+            positionStore: store, bookId: key))
+        coordinator.restoreSync()
+        #expect(coordinator.state.location.coreTextPosition == initial)
+        let navigator = coordinator.navigator
+        controller.onScrollMotion = { navigator.noteScrollMotion() }
+        #expect(!navigator.captureScrollPositionForLifecycleSave(stale))
+        #expect(!(await coordinator.navigator.flush()))
+        #expect(store.loadSync(for: key) == initial)
+        // 自动阅读尚未停下就进入后台，刷新必须采用实际滚动后的坐标。
+        controller.autoScroll(by: 210)
+        let moved = try #require(controller.positionForPersistence())
+        try #require(moved != stale && moved != initial)
+        #expect(navigator.captureScrollPositionForLifecycleSave(moved))
+        #expect(await navigator.flush())
+        #expect(store.loadSync(for: key) == moved)
+        // 下一次移动后别处先更新了文件，覆盖回调到来时不能再次抢写。
+        controller.autoScroll(by: 180)
+        let pending = try #require(controller.positionForPersistence())
+        try #require(pending != moved)
+        let remote = CoreTextReadingPosition(spineIndex: 1, charOffset: 888)
+        let other = JSONFileReadingPositionStore(baseURL: folder)
+        if sync {
+            #expect(other.applySyncItems([ReadingPositionSyncItem(bookId: key, position: remote,
+                                                                 countsPictures: true)]) == 1)
+        } else {
+            await other.save(remote, for: key)
+        }
+        // 同一入口被 ReaderView 的退出、后台与覆盖回调复用，重复回调也不能生成新的阅读意图。
+        for _ in 0..<3 {
+            let sample = try #require(controller.positionForPersistence())
+            #expect(!navigator.captureScrollPositionForLifecycleSave(sample))
+            let receipt = await coordinator.navigator.flush()
+            #expect(!receipt)
+            #expect(store.loadSync(for: key) == remote)
+        }
+        #expect(controller.positionForPersistence() == pending)
+        #expect(!navigator.canPublishPosition)
+        controller.autoScroll(by: 160)
+        let resumed = try #require(controller.positionForPersistence())
+        try #require(resumed != pending)
+        #expect(navigator.captureScrollPositionForLifecycleSave(resumed))
+        #expect(await navigator.flush())
+        #expect(store.loadSync(for: key) == resumed)
+        #expect(collection.contentOffset.y.isFinite)
     }
 
     @Test(arguments: Source.allCases)

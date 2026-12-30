@@ -154,7 +154,7 @@ struct BrowserLayoutLineBreakBaselineTests {
 
         var sourceText = SourceTextBuilder()
         var anchors: [String: Int] = [:]
-        let rootBox = BoxTreeBuilder.buildBlock(
+        let rootBox = BrowserLayoutTestSupport.buildBlock(
             for: zeroRoot,
             config: config,
             sourceText: &sourceText,

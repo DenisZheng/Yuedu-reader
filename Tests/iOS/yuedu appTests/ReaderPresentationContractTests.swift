@@ -425,6 +425,76 @@ struct ReaderPresentationContractTests {
         #expect(await positionStore.load(for: "navigator-test") == CoreTextReadingPosition(spineIndex: 4, charOffset: 96))
     }
 
+    @Test("退出时不把恢复页的页首、旧窗口或换源前的坐标写回")
+    func delayedFlushDoesNotReplaceNewerPosition() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let positionStore = JSONFileReadingPositionStore(baseURL: folder)
+        let key = UUID().uuidString
+        let exact = CoreTextReadingPosition(spineIndex: 3, charOffset: 156)
+        await positionStore.save(exact, for: key)
+        let coordinator = makeSessionCoordinator(bookId: key, positionStore: positionStore)
+        let first = coordinator.navigator
+        first.restoreSync()
+        #expect(!first.captureScrollPositionForLifecycleSave(exact))
+        #expect(!(await first.flush()))
+        #expect(positionStore.loadSync(for: key) == exact)
+
+        first.jump(to: .chapterStart(4))
+        let other = JSONFileReadingPositionStore(baseURL: folder)
+        let second = makeSessionCoordinator(bookId: key, positionStore: other).navigator
+        second.jump(to: .chapterStart(7))
+        let latest = await second.flush()
+        let retired = await first.flush()
+        #expect(latest && !retired)
+        #expect(positionStore.loadSync(for: key) == .chapterStart(7))
+
+        second.jump(to: .chapterStart(8))
+        await positionStore.save(.chapterStart(13), for: key)
+        #expect(!(await second.flush()))
+        #expect(positionStore.loadSync(for: key) == .chapterStart(13))
+        first.jump(to: .chapterStart(2))
+        _ = await first.flush()
+        #expect(positionStore.loadSync(for: key) == .chapterStart(2))
+    }
+
+    @Test("独立写入者替换了磁盘位置，退出不能发布已经失效的进度")
+    func externalPositionRevokesFlush() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = JSONFileReadingPositionStore(baseURL: folder)
+        let key = UUID().uuidString
+        await store.save(.chapterStart(5), for: key)
+        let reader = makeSessionCoordinator(bookId: key, positionStore: store).navigator
+        try #require(reader.restoreSync().coreTextPosition == .chapterStart(5))
+        reader.jump(to: .chapterStart(6))
+        try #require(await reader.flush())
+        let other = UUID().uuidString
+        await store.save(.chapterStart(11), for: other)
+        let newer = try Data(contentsOf: folder.appendingPathComponent(other + ".json"))
+        try newer.write(to: folder.appendingPathComponent(key + ".json"), options: .atomic)
+        #expect(!(await reader.flush()))
+        #expect(!reader.canPublishPosition)
+        #expect(store.loadSync(for: key) == .chapterStart(11))
+    }
+
+    @Test("已经成功的保存被撤销后，退出不能继续报告成功")
+    func previouslySavedButRevokedFlushReportsConflict() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = JSONFileReadingPositionStore(baseURL: folder)
+        let key = UUID().uuidString
+        let first = makeSessionCoordinator(bookId: key, positionStore: store).navigator
+        first.jump(to: .chapterStart(2))
+        #expect(await first.flush())
+        await JSONFileReadingPositionStore(baseURL: folder).save(.chapterStart(8), for: key)
+        #expect(!(await first.flush()))
+        #expect(store.loadSync(for: key) == .chapterStart(8))
+    }
+
     @Test("session coordinator owns transition queue and page-turn effects")
     func sessionCoordinatorOwnsTransitionQueue() {
         let coordinator = makeSessionCoordinator(bookId: "coordinator-transition")
@@ -481,7 +551,7 @@ struct ReaderPresentationContractTests {
 
     private func makeSessionCoordinator(
         bookId: String,
-        positionStore: InMemoryReadingPositionStore = InMemoryReadingPositionStore()
+        positionStore: any ReadingPositionStore = InMemoryReadingPositionStore()
     ) -> ReaderSessionCoordinator {
         ReaderSessionCoordinator(navigator: ReaderNavigator(
             initialState: ReaderPresentationState(

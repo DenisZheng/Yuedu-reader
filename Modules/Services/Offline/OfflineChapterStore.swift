@@ -64,6 +64,7 @@ struct OfflineMangaChapterRequest: Equatable, Sendable {
 struct OfflineTextImageRequest: Equatable, Sendable {
     var bookId: UUID
     var images: [OfflineMangaImageRequest]
+    var scope = OnlineImageScope()
 }
 
 struct OfflineImageResponse: Sendable {
@@ -74,9 +75,22 @@ struct OfflineImageResponse: Sendable {
 
 protocol OfflineImageDownloading: Sendable {
     func response(for request: URLRequest) async throws -> OfflineImageResponse
+    func response(for request: URLRequest, scope: OnlineImageScope) async throws -> OfflineImageResponse
+}
+
+extension OfflineImageDownloading {
+    func response(for request: URLRequest, scope: OnlineImageScope) async throws -> OfflineImageResponse {
+        try await response(for: request)
+    }
 }
 
 struct URLSessionOfflineImageDownloader: OfflineImageDownloading {
+    func response(for request: URLRequest, scope: OnlineImageScope) async throws -> OfflineImageResponse {
+        let (data, response) = try await scope.data(for: request, session: .savedDownloads)
+        return OfflineImageResponse(data: data, statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                                    mimeType: response.mimeType)
+    }
+
     func response(for request: URLRequest) async throws -> OfflineImageResponse {
         // Each image is written to the chapter's directory or `OnlineImageDiskCache`; a URL
         // cache would write it again (`URLSession.savedDownloads`).
@@ -378,7 +392,10 @@ actor OfflineChapterStore: OfflineChapterStoring {
             directory: roots.textImagesDirectory(bookId: request.bookId),
             fileManager: fileManager
         )
-        let pending = request.images.filter { !cache.contains($0.sourceURL) }
+        guard request.scope.isCurrent else { return 0 }
+        let pending = request.images.filter {
+            !cache.contains($0.sourceURL, headers: $0.headers, scope: request.scope)
+        }
         guard !pending.isEmpty else { return 0 }
 
         var stored = 0
@@ -388,33 +405,40 @@ actor OfflineChapterStore: OfflineChapterStoring {
         for batchStart in stride(from: 0, to: pending.count, by: 4) {
             if Task.isCancelled { break }
             let batch = Array(pending[batchStart..<min(batchStart + 4, pending.count)])
-            let results = await withTaskGroup(of: (String, Data?).self) { group in
+            let results = await withTaskGroup(of: (OfflineMangaImageRequest, URL?, Data?).self) { group in
                 for image in batch {
                     let downloader = imageDownloader
+                    let file = cache.fileURL(for: image.sourceURL, headers: image.headers, scope: request.scope)
                     group.addTask {
                         guard let url = URL(string: image.sourceURL) else {
-                            return (image.sourceURL, nil)
+                            return (image, nil, nil)
                         }
+                        guard request.scope.isCurrent else { return (image, nil, nil) }
                         var urlRequest = URLRequest(url: url, timeoutInterval: 30)
                         for (key, value) in image.headers {
                             urlRequest.setValue(value, forHTTPHeaderField: key)
                         }
-                        guard let response = try? await downloader.response(for: urlRequest),
-                              (200...299).contains(response.statusCode),
-                              !response.data.isEmpty,
-                              Self.isSupportedImageData(response.data, mimeType: response.mimeType)
-                        else { return (image.sourceURL, nil) }
-                        return (image.sourceURL, response.data)
+                        do {
+                            let response = try await downloader.response(for: urlRequest, scope: request.scope)
+                            guard (200...299).contains(response.statusCode), !response.data.isEmpty,
+                                  Self.isSupportedImageData(response.data, mimeType: response.mimeType)
+                            else { return (image, nil, nil) }
+                            return (image, file, response.data)
+                        } catch {
+                            return (image, nil, nil)
+                        }
                     }
                 }
-                var values: [(String, Data?)] = []
+                var values: [(OfflineMangaImageRequest, URL?, Data?)] = []
                 for await value in group { values.append(value) }
                 return values
             }
-            for (sourceURL, data) in results {
-                guard let data else { failed += 1; continue }
+            for (image, file, data) in results {
+                guard let file, let data, request.scope.isCurrent, !Task.isCancelled,
+                      file == cache.fileURL(for: image.sourceURL, headers: image.headers, scope: request.scope)
+                else { failed += 1; continue }
                 do {
-                    try cache.write(data, for: sourceURL)
+                    try cache.write(data, to: file)
                     stored += 1
                 } catch {
                     failed += 1

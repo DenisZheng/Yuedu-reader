@@ -1385,7 +1385,7 @@ struct BrowserLayoutInlineFormattingContextCorpusTests {
     ) -> GeometryBuild {
         var sourceText = SourceTextBuilder()
         var anchors: [String: Int] = [:]
-        let rootBox = BoxTreeBuilder.buildBlock(
+        let rootBox = BrowserLayoutTestSupport.buildBlock(
             for: styleRoot,
             config: config,
             sourceText: &sourceText,
@@ -1492,7 +1492,7 @@ struct BrowserLayoutInlineFormattingContextCorpusTests {
     ) -> GeometryEvidence {
         var sourceText = SourceTextBuilder()
         var anchors: [String: Int] = [:]
-        let rootBox = BoxTreeBuilder.buildBlock(
+        let rootBox = BrowserLayoutTestSupport.buildBlock(
             for: styleRoot,
             config: config,
             sourceText: &sourceText,
@@ -1967,7 +1967,7 @@ struct BrowserLayoutInlineFormattingContextCorpusTests {
         ).rootNode
         var sourceText = SourceTextBuilder()
         var anchors: [String: Int] = [:]
-        let root = BoxTreeBuilder.buildBlock(
+        let root = BrowserLayoutTestSupport.buildBlock(
             for: styleRoot,
             config: config,
             sourceText: &sourceText,

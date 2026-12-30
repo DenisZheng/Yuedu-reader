@@ -123,8 +123,8 @@ enum PictureOffsetMigration {
         }
         SourcePerfTrace.record("reader.pictureOffsets.position", "spine=\(saved.spineIndex)", since: start, thresholdMs: 0)
         // A save made meanwhile was a 0.11 build's, and stamped.
-        guard positions.loadSync(for: bookId) == saved, !positions.countsPictures(for: bookId) else { return false }
-        await positions.save(moved, for: bookId)
+        guard await positions.replacePosition(saved, with: moved, for: bookId, requiresUncountedPictures: true)
+        else { return false }
         AppLogger.cache("[PictureOffsets] position bookId=\(bookId) spine=\(saved.spineIndex) charOffset=\(saved.charOffset)→\(moved.charOffset)")
         return moved != saved
     }

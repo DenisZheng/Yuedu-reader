@@ -40,6 +40,7 @@ struct CoreTextScrollHostView: UIViewControllerRepresentable {
     var onVisibleRefreshFinished: (UInt64, ReaderVisibleRefreshOutcome) -> Void = { _, _ in }
     var onTap: () -> Void = {}
     var onUserScrollBegan: () -> Void = {}
+    var onScrollMotion: () -> Void = {}
     var onProgressCommit: (CoreTextReadingPosition) -> Void = { _ in }
     var onInternalLinkTap: (String) -> Void = { _ in }
     var onChapterContentRequired: (Int) -> Void = { _ in }
@@ -55,6 +56,7 @@ struct CoreTextScrollHostView: UIViewControllerRepresentable {
         )
         vc.onTap = onTap
         vc.onUserScrollBegan = onUserScrollBegan
+        vc.onScrollMotion = onScrollMotion
         vc.onProgressCommit = onProgressCommit
         vc.onInternalLinkTap = onInternalLinkTap
         vc.onSegmentBoundary = onSegmentBoundary
@@ -75,6 +77,7 @@ struct CoreTextScrollHostView: UIViewControllerRepresentable {
         guard let collectionVC = vc as? CoreTextCollectionScrollViewController else { return }
         collectionVC.onTap = onTap
         collectionVC.onUserScrollBegan = onUserScrollBegan
+        collectionVC.onScrollMotion = onScrollMotion
         collectionVC.onProgressCommit = onProgressCommit
         collectionVC.onInternalLinkTap = onInternalLinkTap
         collectionVC.onSegmentBoundary = onSegmentBoundary

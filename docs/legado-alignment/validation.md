@@ -2,6 +2,17 @@
 
 本文件只记录实际执行证据和阻碍。计划见 [implementation-plan.md](implementation-plan.md)，不能把环境检查或文档完成当作 RSS 已实现。
 
+## 方案 C：官方 YueduCoreText 0.55.3 隔离验证（2026-12-30）
+
+App 基线 `d6ef3392`（3.0.7，构建 12）。使用官方 `48b8e660`，不加载本地核心或表格补丁。保留自动排版、缓存清理、跨进程位置保护、插图请求隔离、[EPUB 组合恢复](../icloud-drive-folder-sync.md)及验证用例。未改签名、版本或最低部署目标。
+
+- Xcode 27.2，iOS 27.2 专用 iPhone 18 Pro 模拟器，`Reader-Fork-Dev`，Debug。两组分别用 `bash scripts/xctest.sh -t 1800 -l "$log" -- -jobs 5 -configuration Debug -onlyUsePackageVersionsFromResolvedFile "${selectors[@]}"` 串行执行。沿用上次的 37 和 45 个筛选条件，组间有重叠。用 `xcrun xcresulttool get test-results summary --path "$result"` 核对。
+- 阅读、同步与恢复：354 通过，0 失败，0 跳过。普通运行会跳过外部锁用例；最终一轮由宿主进程独占测试书的位置锁，安装前后 inode 一致，同书保存、同步和恢复均被拒绝，其他书仍可写入。
+- 书源、RSS、资源库与搜索：312 项 Swift Testing 加 2 项 UI，314 通过，0 失败，0 跳过。UI 使用 `python3 -I scripts/module_library_fixture.py` 提供回环样本。早先漏启动该服务时模块导入失败。休眠后锁屏期间，0.30.1 与 0.55.3 均出现音频输出超时，RSS MP3 和无网络的本地 PCM 时钟停在 0。解锁后两项单测及 Dev 整组通过，未改播放器、系统音频或断言；不能唯一归因于锁屏。
+- 跨版本：0.30.1 保存的《爱丽丝梦游仙境》和《Children’s Literature》节选用此候选读回，18/18 个阅读顺序项正文摘要相同，48/48 组进度、书签、高亮命中。均无跨行表格或表题。
+- **旧坐标仍有差异**：固定的 17 组自建 EPUB 中，8 组切换引擎且正文与标记位置不同。原样运行旧回退断言出现 15 个问题，跨行样本表后标记 8 → 19，章末 509 → 474，旧下划线指错文字。新版同版本重排和备份测试改用固定的新坐标，验证重复段、书签和批注；通过不代表旧坐标已迁移。
+- `python3 -B -m unittest discover -s scripts/tests -p 'test_*ipa*.py'` 24 项、同命令使用 `test_fork_configuration.py` 9 项均 OK；`ruby scripts/check_localizations.rb` 五语检查通过。未跑完整 CI、iOS 17、真机、真实 Files/WebDAV 和个人书库。回滚：不采用本次隔离补丁，保留原主线及数据；本次未执行发布或真实数据迁移。
+
 ## a6bccfef 完整回归与 Folder Sync 验收（2026-12-27）
 
 本次在独立 worktree `local/full-regression-a6bccfe` 对指定候选执行完整回归，没有修改生产代码、签名配置、CloudKit 权限或用户数据。受测源码与 tree 已核验：

@@ -71,6 +71,9 @@ final class ReaderNavigator: ObservableObject {
     private var saveTask: Task<Void, Never>?
     private var folderTXTEvidence: FolderTXTSaveEvidence?
     private var saveGeneration: UInt64 = 0
+    private var hasPersistableMove = false
+    private var savedCurrentMove = false
+    private var pendingScrollMotion = false
     private let debounceInterval: UInt64 = 300_000_000
 
     // In-flight transition tracking
@@ -150,22 +153,23 @@ final class ReaderNavigator: ObservableObject {
 
     @discardableResult
     func restore() async -> ReaderLocation {
-        guard let positionStore,
-              let saved = await positionStore.load(for: bookId) else {
-            return state.location
+        guard let positionStore else { return state.location }
+        if let files = positionStore as? JSONFileReadingPositionStore, let readerLease {
+            return applyRestored(await files.load(for: bookId, readerLease: readerLease))
         }
-        let location = ReaderLocation(saved, source: .restored)
-        invalidateFolderTXTEvidence()
-        sessionStore.move(to: location)
-        return location
+        return applyRestored(await positionStore.load(for: bookId))
     }
 
     @discardableResult
     func restoreSync() -> ReaderLocation {
-        guard let positionStore,
-              let saved = positionStore.loadSync(for: bookId) else {
-            return state.location
+        if let files = positionStore as? JSONFileReadingPositionStore, let readerLease {
+            return applyRestored(files.loadSync(for: bookId, readerLease: readerLease))
         }
+        return applyRestored(positionStore?.loadSync(for: bookId))
+    }
+
+    private func applyRestored(_ position: CoreTextReadingPosition?) -> ReaderLocation {
+        guard let saved = position else { return state.location }
         let location = ReaderLocation(saved, source: .restored)
         invalidateFolderTXTEvidence()
         sessionStore.move(to: location)
@@ -210,6 +214,32 @@ final class ReaderNavigator: ObservableObject {
 
     func switchMode(to position: CoreTextReadingPosition) {
         move(to: ReaderLocation(position, source: .modeSwitch))
+    }
+
+    // 在手指或自动阅读实际移动时取得写入权，生命周期采样只能沿用，不能抢回。
+    func noteScrollMotion() {
+        guard !pendingScrollMotion else { return }
+        pendingScrollMotion = true
+        if let readerLease, !readerLease.isCurrentWriter {
+            hasPersistableMove = false
+            savedCurrentMove = false
+            saveGeneration &+= 1
+            saveTask?.cancel()
+            _ = readerLease.advanceSaveGeneration()
+        }
+    }
+
+    var canPublishPosition: Bool {
+        hasPersistableMove && (readerLease?.isCurrentWriter ?? true)
+    }
+
+    @discardableResult
+    func captureScrollPositionForLifecycleSave(_ position: CoreTextReadingPosition) -> Bool {
+        guard pendingScrollMotion else { return false }
+        pendingScrollMotion = false
+        guard position != currentLocation, readerLease?.isCurrentWriter ?? true else { return false }
+        move(to: ReaderLocation(position, source: .scrollCommit), claimWrite: false)
+        return true
     }
 
     func scrollCommit(to position: CoreTextReadingPosition) {
@@ -260,34 +290,48 @@ final class ReaderNavigator: ObservableObject {
         sessionStore.updateSpreadMode(spreadMode)
     }
 
-    func flush() async {
-        saveTask?.cancel()
-        saveGeneration &+= 1
-        let generation = saveGeneration
-        let leaseGeneration = readerLease?.advanceSaveGeneration()
-        guard let positionStore else { return }
-        let lease = readerLease
-        defer { withExtendedLifetime(lease) {} }
-        let position = state.location.coreTextPosition
-        let evidence = folderTXTEvidence
-        if let evidence, let fileStore = positionStore as? JSONFileReadingPositionStore {
-            let proof = await evidence.proof(for: position)
-            guard !Task.isCancelled, generation == saveGeneration else { return }
-            await fileStore.save(position, for: bookId, folderTXTProof: proof, readerLease: lease,
-                                 expectedGeneration: leaseGeneration)
-        } else {
-            await positionStore.save(position, for: bookId)
+    @discardableResult
+    func flush() async -> Bool {
+        guard hasPersistableMove, let positionStore else { return false }
+        if !savedCurrentMove {
+            saveTask?.cancel()
+            saveGeneration &+= 1
+            let leaseGeneration = readerLease?.advanceSaveGeneration(claimWrite: false)
+            await persist(positionStore, generation: saveGeneration, leaseGeneration: leaseGeneration)
         }
+        guard savedCurrentMove,
+              readerLease.map(\.isCurrentWriter) ?? true else { return false }
+        let generation = saveGeneration
         await positionStore.flush(for: bookId)
+        if let files = positionStore as? JSONFileReadingPositionStore, let readerLease,
+           !(await files.confirmsPublication(for: bookId, lease: readerLease)) { return false }
+        return generation == saveGeneration && savedCurrentMove && canPublishPosition
+    }
+
+    private func persist(_ store: any ReadingPositionStore, generation: UInt64, leaseGeneration: UInt64?) async {
+        guard generation == saveGeneration, !Task.isCancelled else { return }
+        let position = state.location.coreTextPosition
+        if let fileStore = store as? JSONFileReadingPositionStore {
+            let proof = await folderTXTEvidence?.proof(for: position)
+            guard generation == saveGeneration, !Task.isCancelled else { return }
+            let result = await fileStore.save(position, for: bookId, folderTXTProof: proof,
+                                              readerLease: readerLease, expectedGeneration: leaseGeneration)
+            guard result == .saved else { return }
+        } else {
+            await store.save(position, for: bookId)
+        }
+        if generation == saveGeneration { savedCurrentMove = true }
     }
 
     /// A new load retires the old renderer's evidence before building another map.
     func invalidateFolderTXTEvidence() {
-        let hadEvidence = folderTXTEvidence != nil
         folderTXTEvidence = nil
+        pendingScrollMotion = false
+        hasPersistableMove = false
+        savedCurrentMove = false
         saveGeneration &+= 1
-        _ = readerLease?.advanceSaveGeneration()
-        if hadEvidence { saveTask?.cancel() }
+        _ = readerLease?.advanceSaveGeneration(claimWrite: false)
+        saveTask?.cancel()
     }
 
     var folderTXTSaveGeneration: UInt64? { readerLease?.currentSaveGeneration }
@@ -322,33 +366,23 @@ final class ReaderNavigator: ObservableObject {
         pendingTarget = nil
     }
 
-    private func move(to location: ReaderLocation, persist: Bool = true,
+    private func move(to location: ReaderLocation, persist: Bool = true, claimWrite: Bool = true,
                       folderTXTEvidence evidence: FolderTXTSaveEvidence? = nil) {
+        pendingScrollMotion = false
         sessionStore.move(to: location)
         folderTXTEvidence = evidence
         saveGeneration &+= 1
         let generation = saveGeneration
-        let leaseGeneration = readerLease?.advanceSaveGeneration()
-        guard persist, let positionStore else { return }
+        let leaseGeneration = readerLease?.advanceSaveGeneration(claimWrite: persist && claimWrite)
+        hasPersistableMove = persist
+        savedCurrentMove = false
         saveTask?.cancel()
-        let bookId = bookId
-        let position = location.coreTextPosition
-        let lease = readerLease
+        guard persist, let positionStore else { return }
         saveTask = Task {
-            // The task can outlive the navigator after closing the reader. Keep its
-            // lease until even a cancelled/in-flight save has fully completed.
-            defer { withExtendedLifetime(lease) {} }
-            // convention-allow: timing-wait debounce: coalesces position saves while the reader moves
-            try? await Task.sleep(nanoseconds: debounceInterval)
-            guard !Task.isCancelled else { return }
-            if let evidence, let fileStore = positionStore as? JSONFileReadingPositionStore {
-                let proof = await evidence.proof(for: position)
-                guard !Task.isCancelled, generation == saveGeneration else { return }
-                await fileStore.save(position, for: bookId, folderTXTProof: proof, readerLease: lease,
-                                     expectedGeneration: leaseGeneration)
-            } else {
-                await positionStore.save(position, for: bookId)
-            }
+            // convention-allow: timing-wait debounce: 连续移动只保存最后一次位置
+            do { try await Task.sleep(nanoseconds: debounceInterval) }
+            catch { return }
+            await self.persist(positionStore, generation: generation, leaseGeneration: leaseGeneration)
         }
     }
 

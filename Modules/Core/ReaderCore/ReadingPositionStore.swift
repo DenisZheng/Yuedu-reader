@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 protocol ReadingPositionStore: AnyObject, Sendable {
     func save(_ position: CoreTextReadingPosition, for bookId: String) async
@@ -13,6 +14,20 @@ protocol ReadingPositionStore: AnyObject, Sendable {
 }
 
 extension ReadingPositionStore {
+    // 迁移开始时读取的位置必须仍是当前记录，否则保留后来写入的进度。
+    func replacePosition(_ expected: CoreTextReadingPosition?, with position: CoreTextReadingPosition,
+                         for bookId: String, requiresUncountedPictures: Bool = false) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if let files = self as? JSONFileReadingPositionStore {
+            return await files.save(position, for: bookId, folderTXTProof: nil,
+                                    condition: .matching(expected, requiresUncountedPictures: requiresUncountedPictures)) == .saved
+        }
+        guard loadSync(for: bookId) == expected,
+              !requiresUncountedPictures || !countsPictures(for: bookId) else { return false }
+        await save(position, for: bookId)
+        return loadSync(for: bookId) == position
+    }
+
     func savedChapter(for bookId: String) -> Int? { loadSync(for: bookId)?.spineIndex }
     /// A store with no files from before 0.11 holds nothing to move.
     func countsPictures(for bookId: String) -> Bool { true }
@@ -25,16 +40,38 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     // Same-process active reader ownership, including a closing reader's queued save.
     // Keyed by the actual position path (not only UUID): fixture/device stores can
     // hold separate position folders. All accesses take the existing write lock.
-    private nonisolated(unsafe) static var activeReaders: [String: Int] = [:]
+    private struct ActiveReaders {
+        var count = 0
+        var latestWriter: UUID?
+        var lastPublished: StoredPosition?
+    }
+    private nonisolated(unsafe) static var activeReaders: [String: ActiveReaders] = [:]
+
+    enum SaveResult: Equatable, Sendable {
+        case saved, conflict, failed, cancelled
+    }
+
+    enum WriteCondition: Sendable {
+        case unconditional
+        // nil 代表读到的位置文件不存在，不能和“无需核对”混为一谈。
+        case matching(CoreTextReadingPosition?, requiresUncountedPictures: Bool)
+    }
 
     final class ReaderLease: Sendable {
         fileprivate let key: String
+        fileprivate let id = UUID()
         // Accessed only under the same lock that publishes a position.
         fileprivate nonisolated(unsafe) var saveGeneration: UInt64 = 0
-        fileprivate init(key: String) { self.key = key }
+        fileprivate let textVersion: Int?
+        fileprivate init(key: String, textVersion: Int?) {
+            self.key = key
+            self.textVersion = textVersion
+        }
 
-        func advanceSaveGeneration() -> UInt64 {
+        func advanceSaveGeneration(claimWrite: Bool = true) -> UInt64 {
             JSONFileReadingPositionStore.positionWriteLock.withLock {
+                // 只有实际移动能取得写入权，退出时不能抢回另一个窗口已经更新的位置。
+                if claimWrite { JSONFileReadingPositionStore.activeReaders[key]?.latestWriter = id }
                 saveGeneration &+= 1
                 return saveGeneration
             }
@@ -42,6 +79,12 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
 
         var currentSaveGeneration: UInt64 {
             JSONFileReadingPositionStore.positionWriteLock.withLock { saveGeneration }
+        }
+
+        var isCurrentWriter: Bool {
+            JSONFileReadingPositionStore.positionWriteLock.withLock {
+                JSONFileReadingPositionStore.activeReaders[key]?.latestWriter == id
+            }
         }
         deinit { JSONFileReadingPositionStore.releaseReaderLease(key) }
     }
@@ -52,6 +95,21 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
 
     init(baseURL: URL = StorageLocations.readingPosition) {
         self.baseURL = baseURL
+    }
+
+    // 原子替换会更换位置文件的 inode，因此锁住独立的固定文件。进程退出时内核自动解锁。
+    private func withPositionWrite<T>(for bookID: String, failure: T, _ body: () throws -> T) rethrows -> T {
+        guard !bookID.isEmpty, !bookID.contains("/"), !bookID.utf8.contains(0) else { return failure }
+        return try Self.positionWriteLock.withLock {
+            let lock = baseURL.appendingPathComponent(".\(bookID).position.lock")
+            let fd = open(lock.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                AppLogger.cache("[PositionStore] 无法取得写锁，保留原位置", level: .error)
+                return failure
+            }
+            defer { close(fd) }
+            return try body()
+        }
     }
 
     private func fileURL(for bookId: String) -> URL {
@@ -65,14 +123,14 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     func retainReaderLease(for bookId: String) -> ReaderLease {
         let key = readerKey(for: bookId)
         Self.positionWriteLock.withLock {
-            Self.activeReaders[key, default: 0] += 1
+            Self.activeReaders[key, default: ActiveReaders()].count += 1
         }
-        return ReaderLease(key: key)
+        return ReaderLease(key: key, textVersion: ConvertedTextVersions.shared.version(for: bookId))
     }
 
     private static func releaseReaderLease(_ key: String) {
         positionWriteLock.withLock {
-            if let count = activeReaders[key], count > 1 { activeReaders[key] = count - 1 }
+            if let count = activeReaders[key]?.count, count > 1 { activeReaders[key]?.count = count - 1 }
             else { activeReaders.removeValue(forKey: key) }
         }
     }
@@ -84,29 +142,56 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     // The optional TXT witness is committed in the same atomic file as the actual
     // reader location. All other ordinary writers clear it and cannot forge a
     // relationship from whichever chapter map or settings happen to be current.
+    @discardableResult
     func save(_ position: CoreTextReadingPosition, for bookId: String, folderTXTProof: FolderTXTPositionProof?,
-              readerLease: ReaderLease? = nil, expectedGeneration: UInt64? = nil) async {
-        // A converted book's text version, from its reader (`ConvertedTextVersions`).
-        Self.positionWriteLock.withLock {
-            // The save can leave MainActor before entering this write lock.
-            // A retired renderer's witness must not publish even in that gap.
-            if folderTXTProof != nil, expectedGeneration == nil { return }
-            if let expectedGeneration {
-                guard let readerLease, readerLease.key == readerKey(for: bookId),
-                      readerLease.saveGeneration == expectedGeneration,
-                      Self.activeReaders[readerLease.key, default: 0] > 0 else { return }
+              readerLease: ReaderLease? = nil, expectedGeneration: UInt64? = nil,
+              condition: WriteCondition = .unconditional) async -> SaveResult {
+        do {
+            return try withPositionWrite(for: bookId, failure: SaveResult.failed) {
+                guard !Task.isCancelled else { return .cancelled }
+                let key = readerKey(for: bookId)
+                if let readerLease {
+                    guard readerLease.key == key, readerLease.saveGeneration == expectedGeneration,
+                          Self.activeReaders[key]?.latestWriter == readerLease.id else { return .conflict }
+                } else if folderTXTProof != nil || expectedGeneration != nil {
+                    return .conflict
+                }
+                // 读失败不能被当作首次保存，否则退出阅读会抹掉仍可恢复的原记录。
+                let current = try readStoredPosition(for: bookId)
+                let textVersion = ConvertedTextVersions.shared.version(for: bookId)
+                if let current, !ConvertedTextVersions.shared.indexesReadText(current.textVersion, bookId: bookId) {
+                    Self.activeReaders[key]?.latestWriter = nil
+                    return .conflict
+                }
+                if case let .matching(expected, requiresUncountedPictures) = condition {
+                    let observed = current.map { ReadingPositionSyncItem(bookId: bookId, $0).position }
+                    guard observed == expected, !requiresUncountedPictures || current?.countsPictures != true
+                    else { return .conflict }
+                }
+                // 旧窗口不能把旧坐标盖上新正文的版本号，也不能覆盖独立写入者已替换的位置。
+                if let readerLease,
+                   readerLease.textVersion != textVersion || current != Self.activeReaders[key]?.lastPublished {
+                    Self.activeReaders[key]?.latestWriter = nil
+                    return .conflict
+                }
+                let item = ReadingPositionSyncItem(bookId: bookId, position: position,
+                                                   countsPictures: true, textVersion: textVersion)
+                try validate(item)
+                let proof = folderTXTProof.flatMap {
+                    $0.verifies(item, assetSHA256: $0.identity.assetSHA256) ? $0 : nil
+                }
+                let stored = StoredPosition(position, textVersion: textVersion, folderTXTProof: proof)
+                let bytes = try encoder.encode(stored)
+                guard !Task.isCancelled else { return .cancelled }
+                try bytes.write(to: fileURL(for: bookId), options: .atomic)
+                Self.activeReaders[key]?.lastPublished = stored
+                if readerLease == nil { Self.activeReaders[key]?.latestWriter = nil }
+                return .saved
             }
-            let textVersion = ConvertedTextVersions.shared.version(for: bookId)
-            let item = ReadingPositionSyncItem(bookId: bookId, position: position,
-                                               countsPictures: true, textVersion: textVersion)
-            let proof = folderTXTProof.flatMap {
-                $0.verifies(item, assetSHA256: $0.identity.assetSHA256) ? $0 : nil
-            }
-            guard let data = try? encoder.encode(StoredPosition(position, textVersion: textVersion, folderTXTProof: proof)) else { return }
-            let url = fileURL(for: bookId)
-            try? data.write(to: url, options: .atomic)
+        } catch {
+            AppLogger.cache("[PositionStore] 保存失败，未覆盖原位置", level: .error)
+            return .failed
         }
-        AppLogger.cache("[ProgressTrace][PositionStore] save bookId=\(bookId) spine=\(position.spineIndex) charOffset=\(position.charOffset)")
     }
 
     func load(for bookId: String) async -> CoreTextReadingPosition? {
@@ -114,34 +199,65 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     }
 
     func loadSync(for bookId: String) -> CoreTextReadingPosition? {
-        let url = fileURL(for: bookId)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url) else {
-            AppLogger.cache("[ProgressTrace][PositionStore] load bookId=\(bookId) result=miss")
-            return nil
-        }
-        let position = try? decoder.decode(CoreTextReadingPosition.self, from: data)
-        AppLogger.cache("[ProgressTrace][PositionStore] load bookId=\(bookId) spine=\(position?.spineIndex.description ?? "nil") charOffset=\(position?.charOffset.description ?? "nil")")
-        if position != nil, ConvertedTextVersions.shared.version(for: bookId) != nil {
-            let stamp = (try? decoder.decode(StoredPosition.self, from: data))?.textVersion
-            guard ConvertedTextVersions.shared.indexesReadText(stamp, bookId: bookId) else {
-                // Its offsets index another text. The reader's first save replaces it at this
-                // device's version: last writer wins, as across devices.
-                AppLogger.cache("[ConvertedText] position of another text version not restored bookId=\(bookId) stamp=\(stamp.map(String.init) ?? "none")", level: .notice)
+        loadSync(for: bookId, readerLease: nil)
+    }
+
+    func load(for bookId: String, readerLease: ReaderLease) async -> CoreTextReadingPosition? {
+        loadSync(for: bookId, readerLease: readerLease)
+    }
+
+    func loadSync(for bookId: String, readerLease: ReaderLease?) -> CoreTextReadingPosition? {
+        do {
+            let record: StoredPosition?
+            if let readerLease {
+                record = try Self.positionWriteLock.withLock {
+                    let key = readerKey(for: bookId)
+                    guard readerLease.key == key else { return nil }
+                    let current = try readStoredPosition(for: bookId)
+                    // 只有阅读器真正恢复的位置能建立首写基准，书架查询不能替它确认外部变更。
+                    if Self.activeReaders[key]?.lastPublished != current {
+                        Self.activeReaders[key]?.latestWriter = nil
+                        Self.activeReaders[key]?.lastPublished = current
+                    }
+                    return current
+                }
+            } else {
+                record = try readStoredPosition(for: bookId)
+            }
+            guard let saved = record else { return nil }
+            if ConvertedTextVersions.shared.version(for: bookId) != nil,
+               !ConvertedTextVersions.shared.indexesReadText(saved.textVersion, bookId: bookId) {
+                AppLogger.cache("[ConvertedText] 已跳过其他正文版本的位置", level: .notice)
                 return nil
             }
+            return ReadingPositionSyncItem(bookId: bookId, saved).position
+        } catch {
+            AppLogger.cache("[PositionStore] 位置读取失败", level: .error)
+            return nil
         }
-        return position
+    }
+
+    func confirmsPublication(for bookId: String, lease: ReaderLease) async -> Bool {
+        withPositionWrite(for: bookId, failure: false) {
+            let key = readerKey(for: bookId)
+            guard lease.key == key, Self.activeReaders[key]?.latestWriter == lease.id else { return false }
+            do {
+                if let saved = try readStoredPosition(for: bookId),
+                   saved == Self.activeReaders[key]?.lastPublished,
+                   lease.textVersion == ConvertedTextVersions.shared.version(for: bookId) { return true }
+            } catch {
+                AppLogger.cache("[PositionStore] 无法核对已保存位置", level: .error)
+            }
+            Self.activeReaders[key]?.latestWriter = nil
+            return false
+        }
     }
 
     /// Only the chapter ordinal is needed for the unread count. Do not log
     /// ordinary absence or reinterpret a corrupt file as a verified position.
     func savedChapter(for bookId: String) -> Int? {
         do {
-            let data = try Data(contentsOf: fileURL(for: bookId))
-            return try JSONDecoder().decode(CoreTextReadingPosition.self, from: data).spineIndex
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return nil
+            return try readStoredPosition(for: bookId)?.spineIndex
         } catch {
             AppLogger.cache("Reading position unavailable for unread count", level: .error)
             return nil
@@ -165,7 +281,7 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     /// ignore — 0.11's, and a converted book's text version (`ConvertedTextVersions`). A
     /// position written through `replacePositionsFromSync` carries no 0.11 stamp: another
     /// device's build wrote it. It keeps the text version that device stamped.
-    fileprivate struct StoredPosition: Codable {
+    fileprivate struct StoredPosition: Codable, Equatable {
         let spineIndex: Int
         let charOffset: Int
         var translationOffset: Int?
@@ -235,7 +351,13 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     }
 
     private func readFolderSyncRecord(bookID: UUID) throws -> FolderSyncPositionRecord? {
-        let url = fileURL(for: bookID.uuidString)
+        guard let saved = try readStoredPosition(for: bookID.uuidString) else { return nil }
+        return FolderSyncPositionRecord(item: ReadingPositionSyncItem(bookId: bookID.uuidString, saved),
+                                        txtProof: saved.folderTXTProof)
+    }
+
+    private func readStoredPosition(for bookId: String) throws -> StoredPosition? {
+        let url = fileURL(for: bookId)
         let file: FileHandle
         do { file = try FileHandle(forReadingFrom: url) }
         catch let error as NSError where
@@ -249,12 +371,15 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
             throw CocoaError(.fileReadCorruptFile)
         }
         let saved = try JSONDecoder().decode(StoredPosition.self, from: bytes)
-        let item = ReadingPositionSyncItem(bookId: bookID.uuidString, saved)
+        try validate(ReadingPositionSyncItem(bookId: bookId, saved))
+        return saved
+    }
+
+    private func validate(_ item: ReadingPositionSyncItem) throws {
         guard item.spineIndex >= 0, item.charOffset >= 0,
               item.translationOffset.map({ $0 >= 0 }) ?? true else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return FolderSyncPositionRecord(item: item, txtProof: saved.folderTXTProof)
     }
 
     private func pendingTXTURL(for bookID: UUID) -> URL {
@@ -285,7 +410,7 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     /// its actual chapter map/renderer has verified the saved coordinate space.
     /// Existing positions are intentionally not replaced in this bounded path.
     func queueFolderTXTPosition(_ pending: FolderTXTPendingPosition, bookID: UUID) -> FolderSyncPositionReceipt {
-        Self.positionWriteLock.withLock {
+        withPositionWrite(for: bookID.uuidString, failure: FolderSyncPositionReceipt.writeFailed) {
             guard pending.item.bookId == bookID.uuidString,
                   pending.proof.verifies(pending.item, assetSHA256: pending.proof.identity.assetSHA256) else {
                 return .txtCoordinatesUnverified
@@ -311,13 +436,13 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     /// record and require that no ordinary save created a local position meanwhile.
     func commitVerifiedFolderTXTPosition(_ expected: FolderTXTPendingPosition, actualProof: FolderTXTPositionProof,
                                          bookID: UUID, readerLease: ReaderLease, expectedGeneration: UInt64) -> FolderSyncPositionReceipt {
-        Self.positionWriteLock.withLock {
+        withPositionWrite(for: bookID.uuidString, failure: FolderSyncPositionReceipt.writeFailed) {
             guard expected.proof == actualProof,
                   actualProof.verifies(expected.item, assetSHA256: actualProof.identity.assetSHA256) else {
                 return .txtCoordinatesUnverified
             }
             let key = readerKey(for: bookID.uuidString)
-            guard readerLease.key == key, Self.activeReaders[key] == 1 else { return .activeReader }
+            guard readerLease.key == key, Self.activeReaders[key]?.count == 1 else { return .activeReader }
             guard readerLease.saveGeneration == expectedGeneration else { return .conflict }
             do {
                 guard try readPendingFolderTXTPosition(bookID: bookID) == expected,
@@ -337,7 +462,7 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     /// is never silently reported as identical or overwritten by default.
     func restoreFolderSyncItem(_ item: ReadingPositionSyncItem, bookID: UUID,
                                replaceExisting: Bool = false) -> FolderSyncPositionReceipt {
-        Self.positionWriteLock.withLock {
+        withPositionWrite(for: bookID.uuidString, failure: FolderSyncPositionReceipt.writeFailed) {
             restoreFolderSyncItemWhileLocked(item, bookID: bookID, replaceExisting: replaceExisting)
         }
     }
@@ -355,7 +480,7 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
         // Do not race a live reader or a previously captured, delayed save. That
         // owner must finish before importing progress; otherwise a late save could
         // overwrite a successfully read-back restoration without further user input.
-        let readerCount = Self.activeReaders[readerKey(for: bookID.uuidString)] ?? 0
+        let readerCount = Self.activeReaders[readerKey(for: bookID.uuidString)]?.count ?? 0
         guard readerCount == (allowSingleActiveReader ? 1 : 0) else { return .activeReader }
         do {
             let current = try readFolderSyncItem(bookID: bookID)
@@ -387,8 +512,11 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
                 guard try readFolderSyncItem(bookID: bookID) == current else { return .conflict }
                 try data.write(to: url, options: .atomic)
             }
-            return try readFolderSyncRecord(bookID: bookID) == FolderSyncPositionRecord(item: item, txtProof: txtProof)
-                ? .applied : .writeFailed
+            guard try readFolderSyncRecord(bookID: bookID) == FolderSyncPositionRecord(item: item, txtProof: txtProof) else {
+                return .writeFailed
+            }
+            Self.activeReaders[readerKey(for: bookID.uuidString)]?.lastPublished = stored
+            return .applied
         } catch {
             return .writeFailed
         }
@@ -400,32 +528,32 @@ final class JSONFileReadingPositionStore: ReadingPositionStore {
     /// text, and this device can read only its own.
     @discardableResult
     func applySyncItems(_ items: [ReadingPositionSyncItem]) -> Int {
-        Self.positionWriteLock.withLock { applySyncItemsWhileLocked(items) }
-    }
-
-    private func applySyncItemsWhileLocked(_ items: [ReadingPositionSyncItem]) -> Int {
         var written = 0
         for item in items {
-            let url = fileURL(for: item.bookId)
-            if FileManager.default.fileExists(atPath: url.path) {
-                do {
-                    let saved = try decoder.decode(StoredPosition.self, from: Data(contentsOf: url))
-                    if ReadingPositionSyncItem(bookId: item.bookId, saved) == item { continue }
-                    if (saved.textVersion ?? ConvertedTextVersions.unstamped) != (item.textVersion ?? ConvertedTextVersions.unstamped) {
-                        AppLogger.cache("[ConvertedText] synced position of another text version kept apart bookId=\(item.bookId) saved=\(saved.textVersion.map(String.init) ?? "none") synced=\(item.textVersion.map(String.init) ?? "none")", level: .notice)
-                        continue
-                    }
-                } catch {
-                    AppLogger.cache("[PositionSync] unreadable position file bookId=\(item.bookId), replaced: \(error)", level: .error)
-                }
-            }
-            let stored = StoredPosition(item.position, countsPictures: item.countsPictures, textVersion: item.textVersion)
             do {
-                try encoder.encode(stored).write(to: url, options: .atomic)
-                written += 1
-                AppLogger.cache("[ProgressTrace][PositionStore] synced bookId=\(item.bookId) spine=\(item.spineIndex) charOffset=\(item.charOffset)")
+                written += try withPositionWrite(for: item.bookId, failure: 0) {
+                    let key = readerKey(for: item.bookId)
+                    try validate(item)
+                    guard !Task.isCancelled,
+                          ConvertedTextVersions.shared.indexesReadText(item.textVersion, bookId: item.bookId)
+                    else { return 0 }
+                    if let saved = try readStoredPosition(for: item.bookId) {
+                        if ReadingPositionSyncItem(bookId: item.bookId, saved) == item { return 0 }
+                        if (saved.textVersion ?? ConvertedTextVersions.unstamped) != (item.textVersion ?? ConvertedTextVersions.unstamped) {
+                            AppLogger.cache("[ConvertedText] synced position of another text version kept apart bookId=\(item.bookId) saved=\(saved.textVersion.map(String.init) ?? "none") synced=\(item.textVersion.map(String.init) ?? "none")", level: .notice)
+                            return 0
+                        }
+                    }
+                    let stored = StoredPosition(item.position, countsPictures: item.countsPictures, textVersion: item.textVersion)
+                    try encoder.encode(stored).write(to: fileURL(for: item.bookId), options: .atomic)
+                    Self.activeReaders[key]?.lastPublished = stored
+                    Self.activeReaders[key]?.latestWriter = nil
+                    AppLogger.cache("[ProgressTrace][PositionStore] synced bookId=\(item.bookId) spine=\(item.spineIndex) charOffset=\(item.charOffset)")
+                    return 1
+                }
             } catch {
-                AppLogger.cache("[PositionSync] synced position not written bookId=\(item.bookId): \(error)", level: .error)
+                let failure = error as NSError
+                AppLogger.cache("[PositionSync] synced position not applied domain=\(failure.domain) code=\(failure.code)", level: .error)
             }
         }
         return written

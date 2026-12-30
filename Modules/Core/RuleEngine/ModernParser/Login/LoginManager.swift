@@ -4,6 +4,7 @@
 
 import Foundation
 import Security
+import CryptoKit
 import JavaScriptCore
 import os
 
@@ -577,7 +578,7 @@ final class LoginManager: Sendable {
             let changed = state.headerCache[sourceUrl] != raw
             state.headerCache[sourceUrl] = raw
             persistHeader(sourceUrl: sourceUrl, raw: raw)
-            if changed { state.loginInfoRevisions[sourceUrl, default: 0] &+= 1 }
+            if changed { advanceLoginState(&state, sourceUrl: sourceUrl) }
             return (state.loginInfoRevisions[sourceUrl, default: 0], changed)
         }
         if result?.1 == true { notifyLoginInfoChanged(sourceUrl: sourceUrl) }
@@ -605,7 +606,7 @@ final class LoginManager: Sendable {
                 state.headerCache[sourceUrl] = json
                 persistHeader(sourceUrl: sourceUrl, raw: json)
                 // Retire the old credential revision in the same critical section as the repair.
-                state.loginInfoRevisions[sourceUrl, default: 0] &+= 1
+                advanceLoginState(&state, sourceUrl: sourceUrl)
                 return true
             } catch {
                 AppLogger.parse("login header update failed", error: error)
@@ -624,7 +625,7 @@ final class LoginManager: Sendable {
             defaults.removeObject(forKey: LoginManager.loginHeaderPrefix + sourceUrl)
             KeychainHelper.delete(account: LoginManager.loginInfoPrefix + sourceUrl)
             defaults.removeObject(forKey: LoginManager.loginInfoPrefix + sourceUrl)
-            state.loginInfoRevisions[sourceUrl, default: 0] &+= 1
+            advanceLoginState(&state, sourceUrl: sourceUrl)
             return state.loginInfoRevisions[sourceUrl]
         }
         if revision != nil { notifyLoginInfoChanged(sourceUrl: sourceUrl) }
@@ -639,7 +640,7 @@ final class LoginManager: Sendable {
             guard expectedRevision == nil || expectedRevision == state.loginInfoRevisions[sourceUrl, default: 0] else { return nil }
             state.headerCache.removeValue(forKey: sourceUrl)
             defaults.removeObject(forKey: LoginManager.loginHeaderPrefix + sourceUrl)
-            state.loginInfoRevisions[sourceUrl, default: 0] &+= 1
+            advanceLoginState(&state, sourceUrl: sourceUrl)
             return state.loginInfoRevisions[sourceUrl]
         }
         if revision != nil { notifyLoginInfoChanged(sourceUrl: sourceUrl) }
@@ -668,7 +669,7 @@ final class LoginManager: Sendable {
             let changed = getLoginInfo(sourceUrl: sourceUrl) != info
             guard KeychainHelper.save(account: LoginManager.loginInfoPrefix + sourceUrl, data: json,
                                       accessibility: kSecAttrAccessibleAfterFirstUnlock) else { return nil }
-            if changed { state.loginInfoRevisions[sourceUrl, default: 0] &+= 1 }
+            if changed { advanceLoginState(&state, sourceUrl: sourceUrl) }
             return (state.loginInfoRevisions[sourceUrl, default: 0], changed)
         }
         if result?.1 == true { notifyLoginInfoChanged(sourceUrl: sourceUrl) }
@@ -681,6 +682,21 @@ final class LoginManager: Sendable {
             guard value.loginInfoRevisions[sourceUrl, default: 0] == expectedRevision else { throw CancellationError() }
             return try body()
         }
+    }
+
+    // 内存修订号在重启后归零，磁盘图片另用不含凭据的随机分区。
+    private func imagePartitionKey(_ sourceUrl: String) -> String {
+        "imagePartition." + SHA256.hash(data: Data(sourceUrl.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func advanceLoginState(_ state: inout State, sourceUrl: String) {
+        state.loginInfoRevisions[sourceUrl, default: 0] &+= 1
+        defaults.set(UUID().uuidString, forKey: imagePartitionKey(sourceUrl))
+    }
+
+    func imageLoginState(sourceUrl: String) -> (partition: String?, revision: UInt64) {
+        let key = imagePartitionKey(sourceUrl)
+        return state.withLock { (defaults.string(forKey: key), $0.loginInfoRevisions[sourceUrl] ?? 0) }
     }
 
     /// Revision of the credentials used by a source's dynamic header rule.

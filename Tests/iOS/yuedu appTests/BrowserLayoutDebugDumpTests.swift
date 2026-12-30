@@ -34,7 +34,7 @@ struct BrowserLayoutDebugDumpTests {
         let rootNode = builder.buildTree(body: body)
         var source = SourceTextBuilder()
         var anchors: [String: Int] = [:]
-        let rootBox = BoxTreeBuilder.buildBlock(
+        let rootBox = BrowserLayoutTestSupport.buildBlock(
             for: rootNode, config: config,
             sourceText: &source, anchors: &anchors, imageLoader: { _ in nil }
         )

@@ -176,7 +176,7 @@ enum FolderSyncLibraryError: LocalizedError {
 enum FolderSyncLibraryAdapter {
     nonisolated static let maximumBookBytes = 512 * 1024 * 1024
 
-    static func supports(_ book: ReadingBook) -> Bool {
+    nonisolated static func supports(_ book: ReadingBook) -> Bool {
         guard book.isInBookshelf, !book.isOnline, book.remoteSource == nil,
               book.module == nil, book.bookSourceId == nil, book.bookInfoURL == nil, book.tocURL == nil,
               book.aozora == nil, book.mobi == nil, !book.isLegacyParsedEPUB,
@@ -187,6 +187,40 @@ enum FolderSyncLibraryAdapter {
         case "epub": return book.source == "local_epub" && book.resolvedPipelineKind == .epub
         default: return false
         }
+    }
+
+    nonisolated static func isLocalEPUB(_ book: ReadingBook) -> Bool {
+        book.source == "local_epub" && supports(book)
+    }
+
+    // 预览只决定是否提示，执行时仍按当前书架和真实文件重新校验。
+    @concurrent
+    nonisolated static func unverifiedMissingEPUBs(_ items: [FolderSyncBook], records: [ReadingBook],
+                                                    documentsDirectory: URL = StorageLocations.documents) async -> [UUID: String] {
+        SourcePerfTrace.span("folderSync.preview.missingEPUBs",
+                             "main=\(Thread.isMainThread) books=\(records.count) items=\(items.count)", thresholdMs: 0) {
+            let ids = Set(items.lazy.filter { $0.suffix == "epub" }.map(\.id))
+            var missing = [UUID: String]()
+            for book in records where ids.contains(book.id) && book.epubAssetSHA256 == nil && isLocalEPUB(book) {
+                let url = documentsDirectory.appendingPathComponent(book.contentFilename)
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    missing[book.id] = book.contentFilename
+                }
+            }
+            return missing
+        }
+    }
+
+    // 只有路径不存在才允许补书。权限错误、断开的符号链接和非普通文件都不能冒充缺失。
+    @concurrent
+    nonisolated static func epubDigestIfPresent(_ url: URL) async throws -> String? {
+        var info = Darwin.stat()
+        if url.path.withCString({ Darwin.lstat($0, &info) }) != 0 {
+            guard errno == ENOENT else { throw FolderSyncLibraryError.invalidFile }
+            return nil
+        }
+        guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { throw FolderSyncLibraryError.invalidFile }
+        return try await copyAndHash(source: url, destination: nil).sha256
     }
 
     nonisolated static func safeBasename(_ name: String) -> Bool {
@@ -227,7 +261,11 @@ enum FolderSyncLibraryAdapter {
         let staged = stagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: false)
         let identity = try await copyAndHash(source: source, destination: staged)
         do {
+            if suffix == "epub", let known = local.epubAssetSHA256, known != identity.sha256 {
+                throw FolderSyncLibraryError.checksumMismatch
+            }
             guard let current = store.shelfRecord(id: bookID), supports(current),
+                  current.epubAssetSHA256 == local.epubAssetSHA256,
                   current.contentFilename == filename,
                   current.title == local.title, current.author == local.author,
                   try positionStore.folderSyncRecord(bookID: bookID) == record else {
@@ -254,7 +292,7 @@ enum FolderSyncLibraryAdapter {
     /// Re-check it here at the boundary. Existing local bytes and positions never
     /// get replaced unless explicitly requesting the remote compatible position.
     static func restore(_ book: FolderSyncBook, stagedURL: URL, store: BookStore,
-                        replacePosition: Bool = false,
+                        replacePosition: Bool = false, confirmedLegacyFilename: String? = nil,
                         documentsDirectory: URL = StorageLocations.documents,
                         positionStore: JSONFileReadingPositionStore = .init()) async throws -> FolderSyncRestoreResult {
         try validate(book)
@@ -263,24 +301,36 @@ enum FolderSyncLibraryAdapter {
             throw FolderSyncLibraryError.checksumMismatch
         }
 
+        var missing: (url: URL, revision: UInt64)?
         if let existing = store.readingRecord(id: book.id) {
+            let revision = store.mutationRevision
             guard supports(existing),
-                  (existing.contentFilename as NSString).pathExtension.lowercased() == book.suffix else {
+                  (existing.contentFilename as NSString).pathExtension.lowercased() == book.suffix,
+                  book.suffix != "epub" || existing.epubAssetSHA256 == nil || existing.epubAssetSHA256 == book.assetSHA256 else {
                 return .init(content: .conflict, position: .none)
             }
             let source = documentsDirectory.appendingPathComponent(existing.contentFilename, isDirectory: false)
-            let localIdentity = try await copyAndHash(source: source, destination: nil)
-            guard localIdentity == expected,
-                  store.shelfRecord(id: book.id)?.contentFilename == existing.contentFilename else {
+            let digest: String?
+            if book.suffix == "epub" {
+                digest = try await epubDigestIfPresent(source)
+            } else {
+                digest = try await copyAndHash(source: source, destination: nil).sha256
+            }
+            guard store.mutationRevision == revision else { throw FolderSyncLibraryError.changedLibrary }
+            if let digest {
+                guard digest == expected.sha256 else { return .init(content: .conflict, position: .none) }
+                try await store.verifyFolderSyncBookPersisted(id: book.id, filename: existing.contentFilename)
+                guard try await copyAndHash(source: source, destination: nil) == expected,
+                      store.mutationRevision == revision else {
+                    return .init(content: .conflict, position: .none)
+                }
+                return .init(content: .alreadyMatching,
+                             position: restorePosition(book, store: positionStore, replacePosition: replacePosition))
+            }
+            guard existing.epubAssetSHA256 != nil || confirmedLegacyFilename == existing.contentFilename else {
                 return .init(content: .conflict, position: .none)
             }
-            try await store.verifyFolderSyncBookPersisted(id: book.id, filename: existing.contentFilename)
-            guard try await copyAndHash(source: source, destination: nil) == expected,
-                  store.shelfRecord(id: book.id)?.contentFilename == existing.contentFilename else {
-                return .init(content: .conflict, position: .none)
-            }
-            return .init(content: .alreadyMatching,
-                         position: restorePosition(book, store: positionStore, replacePosition: replacePosition))
+            missing = (source, revision)
         }
 
         // Generated basename is never assembled from cloud path or title. The
@@ -301,7 +351,10 @@ enum FolderSyncLibraryAdapter {
             throw error
         }
         // Identity may have arrived on this device while bytes were being copied.
-        guard !store.recordIDs.contains(book.id) else {
+        if let missing {
+            guard try await epubDigestIfPresent(missing.url) == nil,
+                  store.mutationRevision == missing.revision else { throw FolderSyncLibraryError.changedLibrary }
+        } else if store.recordIDs.contains(book.id) {
             // The generated file is deliberately retained; no user content is removed.
             throw FolderSyncLibraryError.changedLibrary
         }
@@ -309,7 +362,9 @@ enum FolderSyncLibraryAdapter {
                                    source: book.suffix == "epub" ? "local_epub" : "local",
                                    contentFilename: filename)
         imported.contentPipelineKind = book.suffix == "epub" ? .epub : .txt
-        try await store.insertFolderSyncBook(imported)
+        if book.suffix == "epub" { imported.epubAssetSHA256 = book.assetSHA256 }
+        try Task.checkCancellation()
+        try await store.insertFolderSyncBook(imported, replacingMissingAt: missing?.revision)
         guard try await copyAndHash(source: destination, destination: nil) == expected,
               store.shelfRecord(id: book.id)?.contentFilename == filename else {
             return .init(content: .conflict, position: .none)

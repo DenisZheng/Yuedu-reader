@@ -24,6 +24,11 @@ struct FolderSyncView: View {
     private struct RestoreIntent {
         let snapshot: FolderSyncManifest
         let generation: UUID
+        let legacyFiles: [UUID: String]
+
+        var unverifiedTitles: String {
+            snapshot.books.filter { legacyFiles[$0.id] != nil }.map(\.title).joined(separator: "、")
+        }
     }
 
     private struct PublicationIntent {
@@ -142,20 +147,24 @@ struct FolderSyncView: View {
             Text(localized("僅在確認已改選新的專用資料夾時停止等待；原快照仍可能存在，若重新在同一資料夾匯出可能產生重複快照。"))
         }
         .confirmationDialog(
-            localized("還原所選快照？"),
+            snapshotToRestore?.legacyFiles.isEmpty == false ? localized("請先確認 EPUB 版本相同。") : localized("還原所選快照？"),
             isPresented: $showingRestoreConfirmation,
             titleVisibility: .visible,
             presenting: snapshotToRestore
         ) { intent in
-            Button(localized("還原並保留本機進度")) {
+            Button(intent.legacyFiles.isEmpty ? localized("還原並保留本機進度") : localized("確認版本相同，保留本機進度")) {
                 restore(intent, replacePosition: false)
             }
-            Button(localized("以快照進度取代本機進度"), role: .destructive) {
+            Button(intent.legacyFiles.isEmpty ? localized("以快照進度取代本機進度") : localized("確認版本相同，使用快照進度"), role: .destructive) {
                 restore(intent, replacePosition: true)
             }
             Button(localized("取消"), role: .cancel) { snapshotToRestore = nil }
-        } message: { _ in
-            Text(localized("兩種方式都新增缺少的書籍，且不覆蓋本機正文。EPUB 可取代相容且未開啟的本機進度；TXT 只接受具驗證資料且尚無本機進度的書籍，首次開書再確認位置。"))
+        } message: { intent in
+            if intent.legacyFiles.isEmpty {
+                Text(localized("兩種方式都新增缺少的書籍，且不覆蓋本機正文。EPUB 可取代相容且未開啟的本機進度；TXT 只接受具驗證資料且尚無本機進度的書籍，首次開書再確認位置。"))
+            } else {
+                Text(localized("備份缺少檔案校驗資料。版本不同可能讓書籤和批註指向錯誤段落。") + "\n" + intent.unverifiedTitles)
+            }
         }
     }
 
@@ -359,8 +368,13 @@ struct FolderSyncView: View {
                 ForEach(session.snapshots) { snapshot in
                     Button {
                         guard generation == session.bindingGeneration else { return }
-                        snapshotToRestore = RestoreIntent(snapshot: snapshot, generation: generation)
-                        showingRestoreConfirmation = true
+                        perform {
+                            let legacyFiles = await FolderSyncLibraryAdapter.unverifiedMissingEPUBs(
+                                snapshot.books, records: store.readingBooks)
+                            guard generation == session.bindingGeneration else { return }
+                            snapshotToRestore = RestoreIntent(snapshot: snapshot, generation: generation, legacyFiles: legacyFiles)
+                            showingRestoreConfirmation = true
+                        }
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: DSSpacing.xs) {
@@ -457,6 +471,7 @@ struct FolderSyncView: View {
         snapshotToRestore = nil
         perform {
             await session.restore(snapshot: intent.snapshot, store: store, replacePosition: replacePosition,
+                                  confirmedLegacyFiles: intent.legacyFiles,
                                   expectedGeneration: intent.generation)
             reloadBooks()
         }

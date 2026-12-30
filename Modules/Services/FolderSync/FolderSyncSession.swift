@@ -166,7 +166,7 @@ final class FolderSyncSession {
     }
 
     func restore(snapshot: FolderSyncManifest, store: BookStore, replacePosition: Bool = false,
-                 expectedGeneration: UUID) async {
+                 confirmedLegacyFiles: [UUID: String] = [:], expectedGeneration: UUID) async {
         guard !isBusy, expectedGeneration == bindingGeneration, let bookmark, snapshots.contains(snapshot) else { return }
         isBusy = true
         lastRestore = []
@@ -182,7 +182,8 @@ final class FolderSyncSession {
             for item in prepared {
                 do {
                     try Task.checkCancellation()
-                    let result = try await FolderSyncLibraryAdapter.restore(item.book, stagedURL: item.stagedURL, store: store, replacePosition: replacePosition)
+                    let result = try await FolderSyncLibraryAdapter.restore(item.book, stagedURL: item.stagedURL,
+                        store: store, replacePosition: replacePosition, confirmedLegacyFilename: confirmedLegacyFiles[item.book.id])
                     results.append(FolderSyncRestoreSummary(book: item.book, result: result))
                 } catch {
                     results.append(FolderSyncRestoreSummary(book: item.book, result: nil))

@@ -751,6 +751,8 @@ final class EPUBPageRenderer: ObservableObject {
         customScheme: String = "reader-online",
         imageDecode: (@Sendable (Data, String) async -> Data?)? = nil,
         imageHeaders: [String: String] = [:],
+        imageSource: BookSource? = nil,
+        imageScope: OnlineImageScope = .init(),
         imageCacheDirectory: URL? = nil
     ) {
         writingModes = nil
@@ -771,6 +773,8 @@ final class EPUBPageRenderer: ObservableObject {
             chapterSourceHrefs: chapterSourceHrefs,
             imageDecode: imageDecode,
             imageHeaders: imageHeaders,
+            imageSource: imageSource,
+            imageScope: imageScope,
             imageCacheDirectory: imageCacheDirectory
         )
         let chapterDocumentStore = ChapterDocumentStore(builder: onlineBuilder)

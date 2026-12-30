@@ -820,7 +820,12 @@ actor OfflineDownloadManager: OfflineDownloadManaging {
         book: ReadingBook,
         package: ChapterPackage
     ) async -> OfflineTextImageRequest {
-        let defaultHeaders = await sourceImageHeaders(for: book)
+        let source = await MainActor.run {
+            book.bookSourceId.flatMap { BookSourceStore.shared.source(id: $0) }
+        }
+        let scope = source.map(OnlineImageScope.init(source:)) ?? OnlineImageScope(sourceID: book.bookSourceId)
+        let defaultHeaders = BookCoverLoader.headers(sourceBaseURL: source?.bookSourceUrl,
+                                                     sourceHeaders: await source?.resolvedHeaders() ?? [:])
         // Same extraction the comic path uses — `<img>` srcs, http(s) only, `,{headers}` honoured.
         // Prose chapters additionally carry per-image headers as a src fragment, because the
         // sanitizer had to move them off the tag; decode those back before requesting.
@@ -828,12 +833,11 @@ actor OfflineDownloadManager: OfflineDownloadManaging {
             let decoded = OnlineImageRequestOptions.decode(image.url)
             return OfflineMangaImageRequest(
                 sourceURL: decoded.src,
-                headers: defaultHeaders
-                    .merging(image.headers) { _, perImage in perImage }
-                    .merging(decoded.headers) { _, perImage in perImage }
+                headers: OnlineImageScope.headers(scope.inheritedHeaders(defaultHeaders, for: decoded.src),
+                                                  image.headers, decoded.headers)
             )
         }
-        return OfflineTextImageRequest(bookId: book.id, images: images)
+        return OfflineTextImageRequest(bookId: book.id, images: images, scope: scope)
     }
 
     private func mangaRequest(

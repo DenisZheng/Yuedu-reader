@@ -7,7 +7,7 @@ import YueduCoreText
 @Suite("Folder sync local library", .serialized)
 @MainActor
 struct FolderSyncLibraryAdapterTests {
-    @MainActor private struct Device {
+    @MainActor struct Device {
         let root: URL
         let documents: URL
         let staging: URL

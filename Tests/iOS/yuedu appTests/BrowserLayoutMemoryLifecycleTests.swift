@@ -3,12 +3,7 @@ import Testing
 import UIKit
 @testable import yuedu_app
 
-/// Phase 2B memory lifecycle: retained RSS must NOT grow monotonically with
-/// page turns or chapter count, and the memory tracker must show per-type
-/// retain/release balance after eviction.
-/// `.serialized` belongs on the suite: as a trait on a non-parameterized `@Test`
-/// function it is silently ignored, and these three share `MemoryTracker`'s
-/// global counters, so they must not interleave.
+/// 重复排版的进程内存、章节记账及直接绘制。窗口逐出由 BrowserLayoutPageEngineTests 验证。
 @Suite(.serialized)
 @MainActor
 struct BrowserLayoutMemoryLifecycleTests {
@@ -23,7 +18,6 @@ struct BrowserLayoutMemoryLifecycleTests {
     /// Simulates paging through a chapter: the same layout is laid out,
     /// walked page-by-page (sessions), and released — six consecutive runs.
     @Test func retainedRSSDoesNotGrowAcrossRepeatedLayouts() async throws {
-        MemoryTracker.reset()
         let text = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 80)
         let html = "<html><body><p>\(text)</p></body></html>"
 
@@ -49,10 +43,9 @@ struct BrowserLayoutMemoryLifecycleTests {
         #expect(footprints.last! <= (footprints.max() ?? 0) + 512_000)
     }
 
-    /// The memory tracker must release chapter artifacts on eviction: after a
-    /// chapter is laid out AND evicted, retained per-type bytes return to ~0.
-    @Test func trackerReleasesOnEviction() async throws {
-        MemoryTracker.reset()
+    /// 全进程共用计数器，只比较本次同步操作的差值。
+    @Test func chapterLifecycleAccountingReturnsToBaseline() throws {
+        let baseline = MemoryTracker.snapshot
         let text = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 40)
         let html = "<html><body><p>\(text)</p></body></html>"
         let config = makeConfig()
@@ -67,60 +60,33 @@ struct BrowserLayoutMemoryLifecycleTests {
             themeTextColor: .black, themeBackgroundColor: .white
         )
         layout.recordLifecycleBytes(nodeCount: pipeline.nodeCount, boxCount: pipeline.boxCount)
-        // Build one display list (recorded).
-        _ = layout.displayList(forPage: 0, themeTextColor: .black, oldThemeColor: .black)
-
         let retainedWhileAlive = MemoryTracker.snapshot
-        // `.fragmentTree` is what `recordLifecycleBytes` actually accounts.
-        // This asserted `.pageFragments`, a category nothing ever records, so it
-        // read 0 and the test could only fail — while the release half of it
-        // passed vacuously for the same reason.
-        #expect((retainedWhileAlive[.fragmentTree] ?? 0) > 0)
-        #expect((retainedWhileAlive[.layoutBoxTree] ?? 0) > 0)
-
-        // Eviction releases everything.
         layout.releaseLifecycleBytes()
         let afterRelease = MemoryTracker.snapshot
-        #expect((afterRelease[.fragmentTree] ?? 0) == 0)
-        #expect((afterRelease[.layoutBoxTree] ?? 0) == 0)
-        #expect((afterRelease[.domStyleTree] ?? 0) == 0)
+        for key in [MemoryTracker.ArtifactType.fragmentTree, .layoutBoxTree, .domStyleTree] {
+            #expect(retainedWhileAlive[key, default: 0] > baseline[key, default: 0])
+            #expect(afterRelease[key, default: 0] == baseline[key, default: 0])
+        }
     }
 
-    /// The engine's DisplayList window cache keeps only ±2 pages and rebuilds
-    /// the rest on demand with identical output.
-    @Test func displayListWindowCacheEvictsAndRebuilds() async throws {
-        MemoryTracker.reset()
+    /// 直接构建两次显示列表，只比较文字和几何是否一致；此测试不模拟引擎窗口缓存或逐出。
+    @Test func directDisplayListRebuildHasStableGeometry() throws {
         let text = String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 100)
         let html = "<html><body><p>\(text)</p></body></html>"
         let config = makeConfig()
         let document = BrowserLayoutDocument(html: html, cssTexts: [], config: config)
         let pipeline = try document.makeLayout(containerSize: CGSize(width: 300, height: 160))
         let pages = PageFragmentation.fragment(box: pipeline.rootBox, pageSize: pipeline.contentSize)
-        var layout = BrowserChapterLayout(
+        let layout = BrowserChapterLayout(
             spineIndex: 0, pages: pages, sourceText: pipeline.sourceText,
             anchorOffsets: pipeline.anchorOffsets, fontSize: 17,
             themeTextColor: .black, themeBackgroundColor: .white
         )
-        layout.recordLifecycleBytes(nodeCount: pipeline.nodeCount, boxCount: pipeline.boxCount)
-        #expect(pages.count >= 3)
-
-        // Build lists for all pages (engine path caches ±2 around the current
-        // page — here we simulate by building each page's list).
-        let lists = pages.indices.map {
-            layout.displayList(forPage: $0, themeTextColor: .black, oldThemeColor: .black)
-        }
-        let firstList = lists[0]
-        // Eviction releases the chapter (all fragment/box bytes).
-        layout.releaseLifecycleBytes()
-        let snapshot = MemoryTracker.snapshot
-        // `.fragmentTree`, not the never-recorded `.pageFragments` — that read 0
-        // whatever the engine did, so this assertion never tested anything.
-        #expect((snapshot[.fragmentTree] ?? 0) == 0)
-        // Rebuild after eviction produces identical output.
+        let firstList = layout.displayList(forPage: 0, themeTextColor: .black, oldThemeColor: .black)
         let rebuilt = layout.displayList(forPage: 0, themeTextColor: .black, oldThemeColor: .black)
         #expect(rebuilt.items.count == firstList.items.count)
-        guard case .text(let a) = rebuilt.items.first!,
-              case .text(let b) = firstList.items.first! else {
+        guard case .text(let a)? = rebuilt.items.first,
+              case .text(let b)? = firstList.items.first else {
             Issue.record("expected text")
             return
         }
